@@ -25,7 +25,10 @@ from matplotlib.patches import Polygon
 # Configuration
 # -----------------------------------------------------------------------------
 N_LINE_FAMILIES = 5
-EPS            = 1e-10
+EPS = 1e-10
+ADD_ANG = 0
+BOX_SCALE = 1
+LINEWIDTH = 0.8
 
 # -----------------------------------------------------------------------------
 # Light-weight containers
@@ -51,7 +54,6 @@ class Rhombus:
 # -----------------------------------------------------------------------------
 # Geometry helpers
 # -----------------------------------------------------------------------------
-ADD_ANG = np.pi / 3
 def generate_grid_lines(
     xlim: Tuple[float, float],
     ylim: Tuple[float, float],
@@ -64,7 +66,8 @@ def generate_grid_lines(
     """
     lines: List[Dict] = []
     for j in range(N_LINE_FAMILIES):
-        angle           = j * 2.0 * np.pi / N_LINE_FAMILIES + ADD_ANG
+        angle           = j * np.pi / N_LINE_FAMILIES + ADD_ANG
+        print(f"angle={angle / np.pi} $\pi$")
         cos_a, sin_a    = np.cos(angle), np.sin(angle)
 
         # --- index range k_min … k_max so that every visible line is included
@@ -79,6 +82,30 @@ def generate_grid_lines(
 
         # --- create the clipped segment for each k -----------------------
         for k in range(k_min - 1, k_max + 2):
+
+            # Handle special cases for vertical and horizontal lines first
+            if abs(cos_a) < EPS:
+                y = (k - offsets[j]) / sin_a
+                if ylim[0] <= y <= ylim[1]:
+                    lines.append(
+                        dict(
+                            line_family=j, k=k, angle=angle,
+                            points=[(xlim[0], y), (xlim[1], y)],
+                        )
+                    )
+                continue
+
+            if abs(sin_a) < EPS:
+                x = (k - offsets[j]) / cos_a
+                if xlim[0] <= x <= xlim[1]:
+                    lines.append(
+                        dict(
+                            line_family=j, k=k, angle=angle,
+                            points=[(x, ylim[0]), (x, ylim[1])],
+                        )
+                    )
+                continue
+
             # line equation: x·cos(a) + y·sin(a) + offset = k
             points: List[Tuple[float, float]] = []
 
@@ -152,8 +179,8 @@ def create_rhombus(
     angle1: float,
     angle2: float,
     scale: float = 0.1,
-) -> Tuple[List[np.ndarray], bool]:
-    """Return vertices and wide/thin classification."""
+) -> Tuple[List[np.ndarray], float]:
+    """Return vertices and the smallest internal angle (radians)."""
     # edges parallel to the two grid lines  ⇒  use perpendicular vectors
     angle1 += np.pi / 2
     angle2 += np.pi / 2
@@ -167,14 +194,13 @@ def create_rhombus(
         center + scale * d1 - scale * d2,
     ]
 
-    # classify wide vs thin
+    # smallest internal angle of the rhombus
     diff = abs((angle2 - angle1) % (2 * np.pi))
     diff = diff if diff <= np.pi else 2 * np.pi - diff
-    is_wide = abs(diff - 2 * np.pi / N_LINE_FAMILIES) < abs(
-        diff - 4 * np.pi / N_LINE_FAMILIES
-    )
-    return verts, is_wide
-
+    smallest_angle = diff
+    if smallest_angle > np.pi / 2:
+        smallest_angle = np.pi - smallest_angle
+    return verts, smallest_angle
 
 def _extreme_vertices(
     vertices: List[np.ndarray], direction: np.ndarray, farthest: bool = True
@@ -206,7 +232,7 @@ def _plot_grid_with_rhombi(lines, rhombi, xlim, ylim, outfile):
         ax.add_patch(
             Polygon(
                 r["vertices"],
-                facecolor="lightblue" if r["is_wide"] else "lightcoral",
+                facecolor=r["color"],            # <<< colour by angle
                 edgecolor="black",
                 lw=0.8,
                 alpha=0.7,
@@ -224,7 +250,7 @@ def _plot_rhombi(rhombi, xlim, ylim, outfile):
         ax.add_patch(
             Polygon(
                 r["vertices"],
-                facecolor="lightblue" if r["is_wide"] else "lightcoral",
+                facecolor=r["color"],            # <<< colour by angle
                 edgecolor="black",
                 lw=0.8,
             )
@@ -263,82 +289,82 @@ def _save_chain(chain, unit_dir, k, angle, step, scale):
     plt.close(fig)
 
 
-def build_chain(
-    shape_ordering: List[bool],
-    line_angle: float,
-    k: int,
-    templates: List[Dict] | None = None,
-    scale: float = 1.0,
-    debug: bool = False,
-):
-    """Rebuild the actual rhombi sitting on a single grid-line (for inspection)."""
-    unit_dir = np.array([-np.sin(line_angle), np.cos(line_angle)])
+# def build_chain(
+#     shape_ordering: List[bool],
+#     line_angle: float,
+#     k: int,
+#     templates: List[Dict] | None = None,
+#     scale: float = 1.0,
+#     debug: bool = False,
+# ):
+#     """Rebuild the actual rhombi sitting on a single grid-line (for inspection)."""
+#     unit_dir = np.array([-np.sin(line_angle), np.cos(line_angle)])
 
-    def _prep(vs):
-        vs = np.asarray(vs, float)
-        vs -= vs.mean(axis=0)
-        return vs * scale
+#     def _prep(vs):
+#         vs = np.asarray(vs, float)
+#         vs -= vs.mean(axis=0)
+#         return vs * scale
 
-    # --- first rhombus -------------------------------------------------------
-    if templates:
-        first = _prep(templates[0]["vertices"])
-        current_is_wide = templates[0]["is_wide"]
-    else:
-        ang2 = line_angle + (
-            2 * np.pi / N_LINE_FAMILIES if shape_ordering[0] else 4 * np.pi / N_LINE_FAMILIES
-        )
-        first, _ = create_rhombus(np.zeros(2), line_angle, ang2, scale)
-        current_is_wide = shape_ordering[0]
+#     # --- first rhombus -------------------------------------------------------
+#     if templates:
+#         first = _prep(templates[0]["vertices"])
+#         current_is_wide = templates[0]["is_wide"]
+#     else:
+#         ang2 = line_angle + (
+#             2 * np.pi / N_LINE_FAMILIES if shape_ordering[0] else 4 * np.pi / N_LINE_FAMILIES
+#         )
+#         first, _ = create_rhombus(np.zeros(2), line_angle, ang2, scale)
+#         current_is_wide = shape_ordering[0]
 
-    chain = [(first, current_is_wide)]
-    front = _extreme_vertices(first, unit_dir, farthest=True)
+#     chain = [(first, current_is_wide)]
+#     front = _extreme_vertices(first, unit_dir, farthest=True)
 
-    if debug:
-        _save_chain(chain, unit_dir, k, line_angle, 0, scale)
+#     if debug:
+#         _save_chain(chain, unit_dir, k, line_angle, 0, scale)
 
-    # --- append the rest -----------------------------------------------------
-    for step, (is_wide, tpl) in enumerate(
-        zip(shape_ordering[1:], templates[1:] if templates else [None] * (len(shape_ordering) - 1)),
-        start=1,
-    ):
-        if tpl is not None:
-            temp = _prep(tpl["vertices"])
-        else:
-            ang2 = line_angle + (
-                2 * np.pi / N_LINE_FAMILIES if is_wide else 4 * np.pi / N_LINE_FAMILIES
-            )
-            temp, _ = create_rhombus(np.zeros(2), line_angle, ang2, scale)
+#     # --- append the rest -----------------------------------------------------
+#     for step, (is_wide, tpl) in enumerate(
+#         zip(shape_ordering[1:], templates[1:] if templates else [None] * (len(shape_ordering) - 1)),
+#         start=1,
+#     ):
+#         if tpl is not None:
+#             temp = _prep(tpl["vertices"])
+#         else:
+#             ang2 = line_angle + (
+#                 2 * np.pi / N_LINE_FAMILIES if is_wide else 4 * np.pi / N_LINE_FAMILIES
+#             )
+#             temp, _ = create_rhombus(np.zeros(2), line_angle, ang2, scale)
 
-        rear = _extreme_vertices(temp, unit_dir, farthest=False)
-        shift = np.mean(front, axis=0) - np.mean(rear, axis=0)
-        moved = [v + shift for v in temp]
-        chain.append((moved, is_wide))
-        front = _extreme_vertices(moved, unit_dir, farthest=True)
+#         rear = _extreme_vertices(temp, unit_dir, farthest=False)
+#         shift = np.mean(front, axis=0) - np.mean(rear, axis=0)
+#         moved = [v + shift for v in temp]
+#         chain.append((moved, is_wide))
+#         front = _extreme_vertices(moved, unit_dir, farthest=True)
 
-        if debug:
-            _save_chain(chain, unit_dir, k, line_angle, step, scale)
+#         if debug:
+#             _save_chain(chain, unit_dir, k, line_angle, step, scale)
 
-    # --- final figure --------------------------------------------------------
-    fig, ax = plt.subplots(figsize=(12, 4))
-    for verts, is_wide in chain:
-        ax.add_patch(
-            Polygon(
-                verts,
-                facecolor="lightblue" if is_wide else "lightcoral",
-                edgecolor="black",
-                linewidth=0.8,
-            )
-        )
-    pts = np.vstack([v for verts, _ in chain for v in verts])
-    pad = 0.5 * scale
-    ax.set_xlim(pts[:, 0].min() - pad, pts[:, 0].max() + pad)
-    ax.set_ylim(pts[:, 1].min() - pad, pts[:, 1].max() + pad)
-    ax.set_aspect("equal")
-    ax.axis("off")
-    ax.set_title(f"Line k={k}, angle={np.degrees(line_angle):.1f}° (final)")
-    os.makedirs("line_chain", exist_ok=True)
-    fig.savefig(f"line_chain/line_chain_k{k}_a{int(np.degrees(line_angle))}.png", dpi=300, bbox_inches="tight")
-    plt.close(fig)
+#     # --- final figure --------------------------------------------------------
+#     fig, ax = plt.subplots(figsize=(12, 4))
+#     for verts, is_wide in chain:
+#         ax.add_patch(
+#             Polygon(
+#                 verts,
+#                 facecolor="lightblue" if is_wide else "lightcoral",
+#                 edgecolor="black",
+#                 linewidth=0.8,
+#             )
+#         )
+#     pts = np.vstack([v for verts, _ in chain for v in verts])
+#     pad = 0.5 * scale
+#     ax.set_xlim(pts[:, 0].min() - pad, pts[:, 0].max() + pad)
+#     ax.set_ylim(pts[:, 1].min() - pad, pts[:, 1].max() + pad)
+#     ax.set_aspect("equal")
+#     ax.axis("off")
+#     ax.set_title(f"Line k={k}, angle={np.degrees(line_angle):.1f}° (final)")
+#     os.makedirs("line_chain", exist_ok=True)
+#     fig.savefig(f"line_chain/line_chain_k{k}_a{int(np.degrees(line_angle))}.png", dpi=300, bbox_inches="tight")
+#     plt.close(fig)
 
 
 # -----------------------------------------------------------------------------
@@ -368,14 +394,14 @@ def compute_neighbors(rhombi: List[Dict]) -> Dict[int, set[int]]:
     return neigh
 
 
-def _save_web_frame(placed, rhombi, step, frames, scale):     # <- extra `scale`
+def _save_web_frame(placed, rhombi, step, frames, scale):
     """Save one debug snapshot of the partially-built web."""
     fig, ax = plt.subplots(figsize=(6, 6))
     for idx, verts in placed.items():
         ax.add_patch(
             Polygon(
                 verts,
-                facecolor="lightblue" if rhombi[idx]["is_wide"] else "lightcoral",
+                facecolor=rhombi[idx]["color"],     # <<< colour by angle
                 edgecolor="black",
                 linewidth=0.8,
             )
@@ -473,9 +499,9 @@ def build_web(
         ax.add_patch(
             Polygon(
                 verts,
-                facecolor="lightblue" if rhombi[idx]["is_wide"] else "lightcoral",
+                facecolor=rhombi[idx]["color"],     # <<< colour by angle
                 edgecolor="black",
-                linewidth=0.8,
+                linewidth=LINEWIDTH,
             )
         )
     pts = np.vstack([v for verts in placed.values() for v in verts])
@@ -484,7 +510,7 @@ def build_web(
     ax.set_ylim(pts[:, 1].min() - pad, pts[:, 1].max() + pad)
     ax.set_aspect("equal")
     ax.axis("off")
-    fig.savefig(outfile, dpi=300, bbox_inches="tight")
+    fig.savefig(outfile, dpi=600, bbox_inches="tight")
     plt.close(fig)
 
     # if debug and frames:                       # <-- NEW
@@ -495,20 +521,36 @@ def build_web(
 # Main driver
 # -----------------------------------------------------------------------------
 def main() -> None:
+
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--n-line-families", "-N", type=int, default=5)
+    parser.add_argument("--rotation-angle", "-R", type=float, default=0)  # in radians / pi
+    parser.add_argument("--box-scale", "-B", type=float, default=5)
+    parser.add_argument("--line-width", "-L", type=float, default=0.8)
+    parser.add_argument("--out-dir", "-O", type=str, default="out")
+
+    args = parser.parse_args()
+
+    global N_LINE_FAMILIES, ADD_ANG, BOX_SCALE, LINEWIDTH
+    N_LINE_FAMILIES = args.n_line_families
+    BOX_SCALE = args.box_scale
+    ADD_ANG = args.rotation_angle * np.pi
+    LINEWIDTH = args.line_width
+
+
     # -------------------------------------------------------------------------
     # 0. parameters
     # -------------------------------------------------------------------------
-    box_scale_x, box_scale_y = 10, 10
-    xlim = (-box_scale_x, box_scale_x)
-    ylim = (-box_scale_y, box_scale_y)
+    xlim = (-BOX_SCALE, BOX_SCALE)
+    ylim = (-BOX_SCALE, BOX_SCALE)
 
     # if the values of σj are all rational and distinct, and
     # no two of them sum to an integer,
     # it is impossible for three of the grid lines to intersect at any point.
     # offsets = np.array([1 / np.sqrt(j) for j in range(1, N_LINE_FAMILIES + 1)])
-    offsets = np.array([0, 0.1, 0.2, 0.3, 0.4])
-    a = [0, 1.1, 2.1, 3.1]
-    offsets = np.array(a + [-sum(a)])
+    offsets = np.array([0.01 * i for i in range(N_LINE_FAMILIES)])
 
     # -------------------------------------------------------------------------
     # 1. build geometry
@@ -518,11 +560,11 @@ def main() -> None:
 
     rhombi: List[Dict] = []
     for inter in intersections:
-        verts, wide = create_rhombus(np.array(inter["point"]), *inter["angles"])
+        verts, angle = create_rhombus(np.array(inter["point"]), *inter["angles"])
         rhombi.append(
             dict(
                 vertices=verts,
-                is_wide=wide,
+                smallest_angle=angle,          # <<< store numerical value
                 center=inter["point"],
                 sets=inter["sets"],
                 angles=inter["angles"],
@@ -530,12 +572,20 @@ def main() -> None:
             )
         )
 
+    num_dec_bucket = 4
+    unique_angles = sorted({round(r["smallest_angle"], num_dec_bucket) for r in rhombi})
+    palette = plt.cm.Set3(np.linspace(0, 1, len(unique_angles)))
+    angle_to_colour = {a: palette[i] for i, a in enumerate(unique_angles)}
+    for r in rhombi:
+        r["color"] = angle_to_colour[round(r["smallest_angle"], num_dec_bucket)]
+
     # -------------------------------------------------------------------------
     # 2. plotting
     # -------------------------------------------------------------------------
-    _plot_grid(lines, xlim, ylim, "debruijn_grid.png")
-    _plot_grid_with_rhombi(lines, rhombi, xlim, ylim, "debruijn_grid_rhombi.png")
-    _plot_rhombi(rhombi, xlim, ylim, "penrose_tiling.png")
+    os.makedirs(args.out_dir, exist_ok=True)
+    _plot_grid(lines, xlim, ylim, os.path.join(args.out_dir, "grid.png"))
+    _plot_grid_with_rhombi(lines, rhombi, xlim, ylim, os.path.join(args.out_dir, "grid_rhombi.png"))
+    _plot_rhombi(rhombi, xlim, ylim, os.path.join(args.out_dir, "rhombi.png"))
 
     # -------------------------------------------------------------------------
     # 3. line chains (for every (k, angle) pair)  – optional inspection
@@ -555,17 +605,16 @@ def main() -> None:
     # 4. neighbour web
     # -------------------------------------------------------------------------
     neigh = compute_neighbors(rhombi)
-    build_web(rhombi, neigh, debug=False)
+    build_web(rhombi, neigh, debug=False, outfile=os.path.join(args.out_dir, "tiling.png"))
 
     # -------------------------------------------------------------------------
     # 5. console summary
     # -------------------------------------------------------------------------
-    print(f"Grid lines      : {len(lines)}")
-    print(f"Intersections   : {len(intersections)}")
-    print(f"Rhombi (wide)   : {sum(r['is_wide'] for r in rhombi)}")
-    print(f"Rhombi (thin)   : {sum(not r['is_wide'] for r in rhombi)}")
-
-    print(sum(r['is_wide'] for r in rhombi) / sum(not r['is_wide'] for r in rhombi))
+    from collections import Counter
+    cnt = Counter(round(r["smallest_angle"] * 180 / np.pi, 1) for r in rhombi)
+    print("Rhombi by smallest internal angle:")
+    for ang, n in sorted(cnt.items()):
+        print(f"  {ang:>5.1f}° : {n}")
 
 
 # -----------------------------------------------------------------------------
