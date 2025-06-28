@@ -130,8 +130,9 @@ def create_rhombus(center, angle1, angle2, scale=0.1):
     return vertices, is_wide
 
 # Set up parameters
-xlim = (-10, 10)
-ylim = (-10, 10)
+box_scale_x, box_scale_y = 10, 10
+xlim = (-box_scale_x, box_scale_x)
+ylim = (-box_scale_x, box_scale_y)
 offsets = np.array([1/np.sqrt(j) for j in range(1, N_LINE_FAMILIES+1)])
 
 # Generate grid lines.
@@ -179,9 +180,9 @@ plt.close()
 
 # Figure 2: Grid lines with rhombi overlaid
 fig2, ax2 = plt.subplots(1, 1, figsize=(10, 10))
-selective_k = 11
-selective_angle = 2*np.pi / 5
-# selective_k, selective_angle = None, None
+# selective_k = -11
+# selective_angle = 2*np.pi / 5
+selective_k, selective_angle = None, None
 for line in lines:
     if len(line['points']) >= 2:
         x_vals = [p[0] for p in line['points']]
@@ -257,26 +258,81 @@ def _extreme_vertices(vertices, direction, farthest=True):
 # ---------------------------------------------------------------------------
 # Helper: build a contiguous rhombus chain and save it as a PNG
 # ---------------------------------------------------------------------------
-def build_chain(shape_ordering, line_angle, k, scale=1.0):
+def _save_chain(chain, unit_dir, k, angle, step, scale):
+    fig, ax = plt.subplots(figsize=(12, 4))
+    for verts, is_wide in chain:
+        ax.add_patch(
+            Polygon(
+                verts,
+                facecolor="lightblue" if is_wide else "lightcoral",
+                edgecolor="black",
+                linewidth=0.8,
+                alpha=0.9,
+            )
+        )
+        
+    pts = np.vstack([v for verts, _ in chain for v in verts])
+    pad = 0.5 * scale
+    ax.set_xlim(pts[:, 0].min() - pad, pts[:, 0].max() + pad)
+    ax.set_ylim(pts[:, 1].min() - pad, pts[:, 1].max() + pad)
+    ax.set_aspect("equal")
+    ax.axis("off")
+    ax.set_title(f"step {step} – k={k}, angle={np.degrees(angle):.1f}°")
+    os.makedirs("line_chain/debug", exist_ok=True)
+    fname = f"line_chain/debug/chain_k{k}_a{int(np.degrees(angle))}_s{step}.png"
+    plt.savefig(fname, dpi=120, bbox_inches="tight")
+    plt.close()
+
+
+# ---------------------------------------------------------------------------
+# Helper: build a contiguous rhombus chain and save it as a PNG
+# ---------------------------------------------------------------------------
+def build_chain(shape_ordering, line_angle, k, templates=None, scale=1.0, debug=False):
     """
-    shape_ordering : list[bool]  (True → wide, False → thin)
-    line_angle     : float       (radians, direction of the line family)
-    tag            : tuple       (k, angle) – used in filename / title
+    shape_ordering : list[bool]          – True → wide, False → thin
+    line_angle     : float               – radians, direction of the line family
+    k              : int                 – line index, used for filenames
+    templates      : list[dict] | None   – actual rhombi along the line
+    scale          : float               – edge length multiplier
     """
     unit_dir = np.array([-np.sin(line_angle), np.cos(line_angle)])
 
-    # -- first rhombus at origin ------------------------------------------------
-    angle2 = line_angle + (2*np.pi/N_LINE_FAMILIES if shape_ordering[0]
-                           else 4*np.pi/N_LINE_FAMILIES)
-    first_verts, _ = create_rhombus(np.zeros(2), line_angle, angle2, scale=scale)
-    chain = [(first_verts, shape_ordering[0])]
+    # helper to centre & scale an existing rhombus -----------------------
+    def _prep_vertices(verts):
+        verts = np.asarray(verts, dtype=float)
+        verts -= verts.mean(axis=0)      # centre at origin
+        return verts * scale
+
+    # -- first rhombus ---------------------------------------------------
+    if templates:
+        first_verts = _prep_vertices(templates[0]['vertices'])
+        current_is_wide = templates[0]['is_wide']
+    else:
+        angle2 = line_angle + (
+            2 * np.pi / N_LINE_FAMILIES if shape_ordering[0] else 4 * np.pi / N_LINE_FAMILIES
+        )
+        first_verts, _ = create_rhombus(np.zeros(2), line_angle, angle2, scale=scale)
+        current_is_wide = shape_ordering[0]
+
+    chain = [(first_verts, current_is_wide)]
     front_edge = _extreme_vertices(first_verts, unit_dir, farthest=True)
 
-    # -- grow chain -------------------------------------------------------------
-    for is_wide in shape_ordering[1:]:
-        angle2 = line_angle + (2*np.pi/N_LINE_FAMILIES if is_wide
-                               else 4*np.pi/N_LINE_FAMILIES)
-        temp_verts, _ = create_rhombus(np.zeros(2), line_angle, angle2, scale=scale)
+    # save initial state -------------------------------------------------
+    if debug: _save_chain(chain, unit_dir, k, line_angle, step=0, scale=scale)
+
+    # -- grow chain ------------------------------------------------------
+    steps = zip(
+        shape_ordering[1:],                       # wide / thin flags
+        templates[1:] if templates else [None]*(len(shape_ordering)-1)
+    )
+    for step_idx, (is_wide, tpl) in enumerate(steps, start=1):
+        if tpl is not None:
+            temp_verts = _prep_vertices(tpl['vertices'])
+        else:
+            angle2 = line_angle + (
+                2 * np.pi / N_LINE_FAMILIES if is_wide else 4 * np.pi / N_LINE_FAMILIES
+            )
+            temp_verts, _ = create_rhombus(np.zeros(2), line_angle, angle2, scale=scale)
 
         rear_edge = _extreme_vertices(temp_verts, unit_dir, farthest=False)
         shift = np.mean(front_edge, axis=0) - np.mean(rear_edge, axis=0)
@@ -285,24 +341,33 @@ def build_chain(shape_ordering, line_angle, k, scale=1.0):
         chain.append((moved, is_wide))
         front_edge = _extreme_vertices(moved, unit_dir, farthest=True)
 
-    # -- plot -------------------------------------------------------------------
+        # save intermediate state ---------------------------------------
+        if debug: _save_chain(chain, unit_dir, k, line_angle, step=step_idx, scale=scale)
+
+
+    # -- final plot -------------------------------------------------------------
     fig, ax = plt.subplots(figsize=(12, 4))
     for verts, is_wide in chain:
-        ax.add_patch(Polygon(verts,
-                             facecolor='lightblue' if is_wide else 'lightcoral',
-                             edgecolor='black', linewidth=0.8))
+        ax.add_patch(
+            Polygon(
+                verts,
+                facecolor="lightblue" if is_wide else "lightcoral",
+                edgecolor="black",
+                linewidth=0.8,
+            )
+        )
+        
     pts = np.vstack([v for verts, _ in chain for v in verts])
     pad = 0.5 * scale
     ax.set_xlim(pts[:, 0].min() - pad, pts[:, 0].max() + pad)
     ax.set_ylim(pts[:, 1].min() - pad, pts[:, 1].max() + pad)
-    ax.set_aspect('equal')
-    ax.axis('off')
-    ax.set_title(f'Line k={k}, angle={np.degrees(angle):.1f}°')
-    fname = f'line_chain/line_chain_k{k}_a{int(np.degrees(angle))}.png'
+    ax.set_aspect("equal")
+    ax.axis("off")
+    ax.set_title(f"Line k={k}, angle={np.degrees(line_angle):.1f}° (final)")
+    fname = f"line_chain/line_chain_k{k}_a{int(np.degrees(line_angle))}.png"
     os.makedirs("line_chain", exist_ok=True)
-    plt.savefig(fname, dpi=150, bbox_inches='tight')
+    plt.savefig(fname, dpi=150, bbox_inches="tight")
     plt.close()
-
 
 # ---------------------------------------------------------------------------
 # Build & plot a chain for every (k, angle) pair
@@ -312,14 +377,9 @@ for (k, angle), group in k_angle_points.items():
     dir_vec = np.array([-np.sin(angle), np.cos(angle)])
     group.sort(key=lambda r: np.dot(dir_vec, np.array(r['center'])))
     angle_deg = angle / (2*np.pi) * 360
-    print(f"{angle_deg=} {dir_vec=}")
     ordering = [r['is_wide'] for r in group]
 
-    build_chain(ordering, angle, k)
-    break
-
-
-
+    build_chain(ordering, angle, k, templates=group)   # pass actual rhombi
 
 # ---------------------------------------------------------------------------
 # 1.  Build a neighbour dictionary
@@ -337,18 +397,18 @@ def compute_neighbors(rhombi):
     for idx, r in enumerate(rhombi):
         r['idx'] = idx
 
-    # --- group rhombi by each (k, angle) pair they belong to -----------------
+    # --- group rhombi by each (k, angle) pair they belong to ---------------
     groups = defaultdict(list)
     for r in rhombi:
         for k, a in zip(r['ks'], r['angles']):
             groups[(k, a)].append(r)
 
-    # --- sort the rhombi inside every line-group -----------------------------
+    # --- sort the rhombi inside every line-group ---------------------------
     for (k, a), grp in groups.items():
         direction = np.array([-np.sin(a), np.cos(a)])   # unit vector of the line
         grp.sort(key=lambda r: np.dot(direction, r['center']))
 
-    # --- collect neighbours ---------------------------------------------------
+    # --- collect neighbours ------------------------------------------------
     neigh = {r['idx']: set() for r in rhombi}
     for grp in groups.values():
         for j, r in enumerate(grp):
@@ -369,24 +429,42 @@ def build_web(rhombi, neighbours, scale=1.0, outfile='rhombus_web.png'):
     """
     placed = {}                                # idx → list[vertices]
 
-    # --- helper --------------------------------------------------------------
+    # --- helper ------------------------------------------------------------
+    def _prep_vertices(verts):
+        verts = np.asarray(verts, dtype=float)
+        verts -= verts.mean(axis=0)            # centre at origin
+        return verts * scale
+
     def _place_neighbor(base_idx, neigh_idx):
+        """
+        Translate the ACTUAL neighbour rhombus so that its shared edge aligns
+        with `base_idx` – identical idea to `build_chain`.
+        """
         base_verts = placed[base_idx]
         r_base, r_neigh = rhombi[base_idx], rhombi[neigh_idx]
 
-        # angle common to both rhombi (defines the shared edge)
-        shared_angle = next(a for a in r_base['angles'] if a in r_neigh['angles'])
-        other_angle  = r_neigh['angles'][0] if r_neigh['angles'][1] == shared_angle else r_neigh['angles'][1]
-
-        # template (unshifted) neighbour
-        neigh_verts, _ = create_rhombus(np.zeros(2), shared_angle, other_angle, scale=scale)
-
-        # direction along the shared grid-line
+        # shared grid-line angle & corresponding direction vector
+        shared_angle = None
+        for i in range(2):
+            for j in range(2):
+                ba, na = r_base["angles"][i], r_neigh["angles"][j]
+                bk, nk = r_base["ks"][i], r_neigh["ks"][j]
+                if ba == na and bk == nk:
+                    shared_angle = na
+                    break
+            if shared_angle is not None:
+                break
+        # shared_angle_ = next(a for a in r_base['angles'] if a in r_neigh['angles'])
+        assert shared_angle is not None
         d = np.array([-np.sin(shared_angle), np.cos(shared_angle)])
 
-        # decide which edge is front / rear w.r.t. base → neighbour direction
+        # vertices of neighbour (centred + scaled, *no* re-creation)
+        neigh_verts = _prep_vertices(r_neigh['vertices'])
+
+        # decide placement side (+ / − along `d`)
         sign = np.sign(np.dot(np.array(r_neigh['center']) - np.array(r_base['center']), d))
-        sign = 1 if sign >= 0 else -1     # guard tiny eps
+        assert sign != 0
+        sign = 1 if sign >= 0 else -1  # guard zero
 
         front_edge  = _extreme_vertices(base_verts,  d, farthest=(sign > 0))
         rear_edge_n = _extreme_vertices(neigh_verts, d, farthest=(sign < 0))
@@ -394,10 +472,9 @@ def build_web(rhombi, neighbours, scale=1.0, outfile='rhombus_web.png'):
         shift = np.mean(front_edge, axis=0) - np.mean(rear_edge_n, axis=0)
         placed[neigh_idx] = [v + shift for v in neigh_verts]
 
-    # --- seed with first rhombus --------------------------------------------
+    # --- seed with first rhombus ------------------------------------------
     s0 = 0
-    a0, a1 = rhombi[s0]['angles']
-    placed[s0], _ = create_rhombus(np.zeros(2), a0, a1, scale=scale)
+    placed[s0] = _prep_vertices(rhombi[s0]['vertices'])
 
     queue, seen = [s0], {s0}
     while queue:
@@ -409,12 +486,26 @@ def build_web(rhombi, neighbours, scale=1.0, outfile='rhombus_web.png'):
             seen.add(nbr)
             queue.append(nbr)
 
-    # --- plot ----------------------------------------------------------------
+    # --- plot --------------------------------------------------------------
     fig, ax = plt.subplots(figsize=(10, 10))
     for idx, verts in placed.items():
-        ax.add_patch(Polygon(verts,
-                             facecolor='lightblue' if rhombi[idx]['is_wide'] else 'lightcoral',
-                             edgecolor='black', linewidth=0.8))
+        ax.add_patch(
+            Polygon(
+                verts,
+                facecolor='lightblue' if rhombi[idx]['is_wide'] else 'lightcoral',
+                edgecolor='black',
+                linewidth=0.8,
+            )
+        )
+
+        # Add label.
+        # centroid = np.mean(verts, axis=0)
+        # ax.text(
+        #     centroid[0], centroid[1], str(idx),
+        #     ha='center', va='center',
+        #     fontsize=6, color='black', zorder=5
+        # )
+
     pts = np.vstack([v for verts in placed.values() for v in verts])
     pad = 0.5 * scale
     ax.set_xlim(pts[:, 0].min() - pad, pts[:, 0].max() + pad)
@@ -425,12 +516,9 @@ def build_web(rhombi, neighbours, scale=1.0, outfile='rhombus_web.png'):
     plt.savefig(outfile, dpi=150, bbox_inches='tight')
     plt.close()
 
-neighbours = compute_neighbors(rhombi)
-print(f"Neighbour web built – average degree "
-      f"{np.mean([len(v) for v in neighbours.values()]):.2f}")
-
-build_web(rhombi, neighbours)
-
+neigh = compute_neighbors(rhombi)
+print(neigh)
+build_web(rhombi, neigh)
 
 print(f"Generated {len(lines)} grid lines")
 print(f"Found {len(intersections)} intersections")
