@@ -15,7 +15,9 @@ import os
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import List, Tuple, Dict, Optional
+from matplotlib.collections import PatchCollection         #  NEW
 import imageio.v2 as imageio
+import time
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -345,47 +347,56 @@ def _save_web_frame(placed, rhombi, step, frames, scale):
 
 
 
-def build_web(
+def build_tiling(
     rhombi: List[Dict],
     neighbours: Dict[int, set[int]],
     scale: float = 1.0,
     outfile: str = "rhombus_web.png",
-    debug: bool = False,                       # <-- NEW
-    gif_outfile: str = "rhombus_web.gif",      # <-- NEW
+    debug: bool = False,
+    gif_outfile: str = "rhombus_web.gif",
 ):
     """Lay the entire tiling by gluing rhombi together along shared edges."""
-    placed: Dict[int, List[np.ndarray]] = {}
+    t0 = time.time()
 
+    # ---------------------------------------------------------------------
+    # ➊  One-off pre-computations
+    # ---------------------------------------------------------------------
     def _prep(vs):
         vs = np.asarray(vs, float)
         vs -= vs.mean(axis=0)
         return vs * scale
 
+    for r in rhombi:                                   # cache centred vertices
+        r["_verts"] = _prep(r["vertices"])
+
+    angle_dirs = {                                     # cache direction vectors
+        a: np.array([-np.sin(a), np.cos(a)])
+        for r in rhombi
+        for a in r["angles"]
+    }
+
+    placed: Dict[int, List[np.ndarray]] = {}
     def _place_neighbor(base_idx: int, neigh_idx: int):
         base_verts = placed[base_idx]
         r_base, r_neigh = rhombi[base_idx], rhombi[neigh_idx]
 
-        shared_angle = None
-        for i in range(2):
-            for j in range(2):
-                ba, na = r_base["angles"][i], r_neigh["angles"][j]
-                bk, nk = r_base["ks"][i], r_neigh["ks"][j]
-                if ba == na and bk == nk:
-                    shared_angle = na
-                    break
-            if shared_angle is not None:
-                break
-        assert shared_angle is not None
-        d = np.array([-np.sin(shared_angle), np.cos(shared_angle)])
+        # --- find shared grid line ----------------------------------
+        shared_angle = next(
+            a for a, k in zip(r_base["angles"], r_base["ks"])
+            if (a, k) in zip(r_neigh["angles"], r_neigh["ks"])
+        )
+        d = angle_dirs[shared_angle]              # ➋  cached vector
 
-        neigh_verts = _prep(r_neigh["vertices"])
+        neigh_verts = r_neigh["_verts"]           # ➌  cached vertices
 
-        sign = np.sign(np.dot(np.array(r_neigh["center"]) - np.array(r_base["center"]), d))
-        sign = 1 if sign >= 0 else -1
-        front = _extreme_vertices(base_verts, d, farthest=(sign > 0))
+        sign = np.sign(
+            np.dot(np.array(r_neigh["center"]) - np.array(r_base["center"]), d)
+        ) or 1
+        front = _extreme_vertices(base_verts,  d, farthest=(sign > 0))
         rear  = _extreme_vertices(neigh_verts, d, farthest=(sign < 0))
         shift = np.mean(front, axis=0) - np.mean(rear, axis=0)
         placed[neigh_idx] = [v + shift for v in neigh_verts]
+
 
     # seed with first rhombus
     if debug:                                  # <-- NEW
@@ -413,26 +424,38 @@ def build_web(
                 step += 1
                 _save_web_frame(placed, rhombi, step, frames, scale)  # <- pass scale
 
+    t_build_queue = time.time()
 
     # final plot --------------------------------------------------------------
     fig, ax = plt.subplots(figsize=(10, 10))
+    patches, colours = [], []
     for idx, verts in placed.items():
-        ax.add_patch(
-            Polygon(
-                verts,
-                facecolor=rhombi[idx]["color"],     # <<< colour by angle
-                edgecolor="black",
-                linewidth=LINEWIDTH,
-            )
-        )
+        patches.append(Polygon(verts, closed=True))
+        colours.append(rhombi[idx]["color"])
+
+    coll = PatchCollection(
+        patches,
+        facecolor=colours,
+        edgecolor="black",
+        linewidth=LINEWIDTH,
+    )
+    ax.add_collection(coll)
     pts = np.vstack([v for verts in placed.values() for v in verts])
     pad = 0.5 * scale
     ax.set_xlim(pts[:, 0].min() - pad, pts[:, 0].max() + pad)
     ax.set_ylim(pts[:, 1].min() - pad, pts[:, 1].max() + pad)
     ax.set_aspect("equal")
     ax.axis("off")
+    t_make_fig = time.time()
+
     fig.savefig(outfile, dpi=600, bbox_inches="tight")
     plt.close(fig)
+
+    t_save_fig = time.time()
+
+    print(f"{t_save_fig - t_make_fig=}")
+    print(f"{t_make_fig - t_build_queue=}")
+    print(f"{t_build_queue - t0=}")
 
     # if debug and frames:                       # <-- NEW
     #     imageio.mimsave(gif_outfile, frames, duration=0.5)
@@ -456,12 +479,13 @@ def main() -> None:
 
     args = parser.parse_args()
 
+    t0 = time.time()
+
     global N_LINE_FAMILIES, ADD_ANG, BOX_SCALE, LINEWIDTH
     N_LINE_FAMILIES = args.n_line_families
     BOX_SCALE = args.box_scale
     ADD_ANG = args.rotation_angle * np.pi
     LINEWIDTH = args.line_width
-
 
     # -------------------------------------------------------------------------
     # 0. parameters
@@ -474,7 +498,8 @@ def main() -> None:
     # it is impossible for three of the grid lines to intersect at any point.
     # offsets = np.array([1 / np.sqrt(j) for j in range(1, N_LINE_FAMILIES + 1)])
     offsets = np.array(range(N_LINE_FAMILIES)) / 10_000
-    offsets = np.array([(i * np.sqrt(2)) % 1 for i in range(N_LINE_FAMILIES)])
+    # offsets = np.array([(i * np.sqrt(2)) % 1 for i in range(N_LINE_FAMILIES)])
+    t_param = time.time()
 
     # -------------------------------------------------------------------------
     # build geometry
@@ -516,8 +541,9 @@ def main() -> None:
         else:
             r["color"] = angle_to_colour[round(r["smallest_angle"], num_dec_bucket)]
 
-    _plot_grid_with_rhombi(lines, rhombi, xlim, ylim, os.path.join(args.out_dir, "grid_rhombi.svg"))
-    _plot_rhombi(rhombi, xlim, ylim, os.path.join(args.out_dir, "rhombi.svg"))
+    # _plot_grid_with_rhombi(lines, rhombi, xlim, ylim, os.path.join(args.out_dir, "grid_rhombi.svg"))
+    # _plot_rhombi(rhombi, xlim, ylim, os.path.join(args.out_dir, "rhombi.svg"))
+    t_geom = time.time()
 
     # -------------------------------------------------------------------------
     # line chains (for every (k, angle) pair)  – optional inspection
@@ -536,8 +562,16 @@ def main() -> None:
     # -------------------------------------------------------------------------
     # actual tiling
     # -------------------------------------------------------------------------
+
     neigh = compute_neighbors(rhombi)
-    build_web(rhombi, neigh, debug=False, outfile=os.path.join(args.out_dir, "tiling.svg"))
+    build_tiling(rhombi, neigh, debug=False, outfile=os.path.join(args.out_dir, "tiling.svg"))
+
+    t_tile = time.time()
+
+    print(f"{t_tile - t_geom=}")
+    print(f"{t_geom - t_param=}")
+    tot_time = t_tile - t0
+    print(f"{tot_time=}")
 
     # -------------------------------------------------------------------------
     # console summary
