@@ -19,7 +19,6 @@ def generate_grid_lines(
     lines: List[Dict] = []
     for j in range(n_line_families):
         angle           = j * np.pi / n_line_families + ang_offset
-        print(f"angle={angle / np.pi} $\\pi$")
         cos_a, sin_a    = np.cos(angle), np.sin(angle)
 
         # --- index range k_min … k_max so that every visible line is included

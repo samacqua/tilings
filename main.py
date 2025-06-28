@@ -11,11 +11,13 @@ Nothing in the numerical pipeline was altered.
 """
 from __future__ import annotations
 
+from tqdm import tqdm
 import os
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass
-from typing import List, Tuple, Dict, Optional
-from matplotlib.collections import PatchCollection         #  NEW
+from typing import List, Tuple, Dict
+from matplotlib.collections import PatchCollection
+import itertools
 import imageio.v2 as imageio
 import time
 
@@ -24,18 +26,15 @@ import numpy as np
 from matplotlib.patches import Polygon
 
 from grid_samplers import generate_grid_lines, generate_random_grid_lines, generate_random_angle_grid_lines
-# -----------------------------------------------------------------------------
+
 # Configuration
-# -----------------------------------------------------------------------------
 N_LINE_FAMILIES = 5
 EPS = 1e-10
 ADD_ANG = 0
 BOX_SCALE = 1
 LINEWIDTH = 0.8
 
-# -----------------------------------------------------------------------------
 # Light-weight containers
-# -----------------------------------------------------------------------------
 @dataclass
 class Line:
     line_family: int
@@ -54,11 +53,7 @@ class Rhombus:
     ks: Tuple[int, int]
 
 
-# -----------------------------------------------------------------------------
 # Geometry helpers
-# -----------------------------------------------------------------------------
-
-
 
 def find_intersections(
     lines: List[Dict],
@@ -66,36 +61,62 @@ def find_intersections(
     ylim: Tuple[float, float],
     offsets: np.ndarray,
 ) -> List[Dict]:
-    """Every pairwise intersection of two distinct line families."""
-    inter: List[Dict] = []
-    for i, l1 in enumerate(lines):
-        for l2 in lines[i + 1 :]:
-            if l1["line_family"] == l2["line_family"]:
-                continue
+    """Pair-wise intersections of *different* line families - vectorised."""
 
-            a1, a2 = l1["angle"], l2["angle"]
-            k1 = l1["k"] - offsets[l1["line_family"]]
-            k2 = l2["k"] - offsets[l2["line_family"]]
+    # split lines per family
+    fam_data: Dict[int, Dict[str, list]] = defaultdict(lambda: defaultdict(list))
+    for ln in lines:
+        fam = ln["line_family"]
+        fam_data[fam]["angle"].append(ln["angle"])
+        fam_data[fam]["k"].append(ln["k"])
+        fam_data[fam]["k_adj"].append(ln["k"] - offsets[fam])
 
-            cos1, sin1 = np.cos(a1), np.sin(a1)
-            cos2, sin2 = np.cos(a2), np.sin(a2)
-            det = cos1 * sin2 - cos2 * sin1
-            if abs(det) < EPS:
-                continue
+    # convert to NumPy
+    for d in fam_data.values():
+        for key in d:
+            d[key] = np.asarray(d[key], float)
 
-            x = (k1 * sin2 - k2 * sin1) / det
-            y = (k2 * cos1 - k1 * cos2) / det
-            if xlim[0] <= x <= xlim[1] and ylim[0] <= y <= ylim[1]:
-                inter.append(
-                    dict(
-                        point=(x, y),
-                        sets=(l1["line_family"], l2["line_family"]),
-                        angles=(a1, a2),
-                        ks=(l1["k"], l2["k"]),
-                    )
+    inter: list[dict] = []
+    families = sorted(fam_data)
+
+    # broadcast over every unordered family pair
+    for f1, f2 in itertools.combinations(families, 2):
+        a1, a2 = fam_data[f1]["angle"][:, None], fam_data[f2]["angle"][None, :]
+        k1, k2 = fam_data[f1]["k_adj"][:, None], fam_data[f2]["k_adj"][None, :]
+
+        cos1, sin1 = np.cos(a1), np.sin(a1)
+        cos2, sin2 = np.cos(a2), np.sin(a2)
+        det = cos1 * sin2 - cos2 * sin1
+
+        mask = np.abs(det) > EPS
+        if not np.any(mask):
+            continue
+
+        x = (k1 * sin2 - k2 * sin1) / det
+        y = (k2 * cos1 - k1 * cos2) / det
+        in_bbox = (
+            (xlim[0] <= x) & (x <= xlim[1]) &
+            (ylim[0] <= y) & (y <= ylim[1]) & mask
+        )
+
+        if not np.any(in_bbox):
+            continue
+
+        # indices of the valid intersections
+        idx1, idx2 = np.nonzero(in_bbox)
+        for i1, i2 in zip(idx1, idx2):
+            inter.append(
+                dict(
+                    point=(float(x[i1, i2]), float(y[i1, i2])),
+                    sets=(f1, f2),
+                    angles=(a1[i1, 0], a2[0, i2]),
+                    ks=(
+                        fam_data[f1]["k"][i1],
+                        fam_data[f2]["k"][i2],
+                    ),
                 )
+            )
     return inter
-
 
 def create_rhombus(
     center: np.ndarray,
@@ -104,6 +125,7 @@ def create_rhombus(
     scale: float = 0.1,
 ) -> Tuple[List[np.ndarray], float]:
     """Return vertices and the smallest internal angle (radians)."""
+
     # edges parallel to the two grid lines  ⇒  use perpendicular vectors
     angle1 += np.pi / 2
     angle2 += np.pi / 2
@@ -134,9 +156,8 @@ def _extreme_vertices(
     return [v for v, p in zip(vertices, proj) if np.isclose(p, extreme)]
 
 
-# -----------------------------------------------------------------------------
 # Tiny plotting helpers
-# -----------------------------------------------------------------------------
+
 def _plot_grid(lines: List[Dict], xlim, ylim, outfile: str) -> None:
     fig, ax = plt.subplots(figsize=(10, 10))
     for ln in lines:
@@ -183,116 +204,7 @@ def _plot_rhombi(rhombi, xlim, ylim, outfile):
     fig.savefig(outfile, dpi=300, bbox_inches="tight")
     plt.close(fig)
 
-
-# -----------------------------------------------------------------------------
-# Chain builder (debug visualisation of one grid-line)
-# -----------------------------------------------------------------------------
-def _save_chain(chain, unit_dir, k, angle, step, scale):
-    fig, ax = plt.subplots(figsize=(12, 4))
-    for verts, is_wide in chain:
-        ax.add_patch(
-            Polygon(
-                verts,
-                facecolor="lightblue" if is_wide else "lightcoral",
-                edgecolor="black",
-                linewidth=0.8,
-                alpha=0.9,
-            )
-        )
-    pts = np.vstack([v for verts, _ in chain for v in verts])
-    pad = 0.5 * scale
-    ax.set_xlim(pts[:, 0].min() - pad, pts[:, 0].max() + pad)
-    ax.set_ylim(pts[:, 1].min() - pad, pts[:, 1].max() + pad)
-    ax.set_aspect("equal")
-    ax.axis("off")
-    ax.set_title(f"step {step} – k={k}, angle={np.degrees(angle):.1f}°")
-    os.makedirs("line_chain/debug", exist_ok=True)
-    fname = f"line_chain/debug/chain_k{k}_a{int(np.degrees(angle))}_s{step}.png"
-    fig.savefig(fname, dpi=120, bbox_inches="tight")
-    plt.close(fig)
-
-
-# def build_chain(
-#     shape_ordering: List[bool],
-#     line_angle: float,
-#     k: int,
-#     templates: List[Dict] | None = None,
-#     scale: float = 1.0,
-#     debug: bool = False,
-# ):
-#     """Rebuild the actual rhombi sitting on a single grid-line (for inspection)."""
-#     unit_dir = np.array([-np.sin(line_angle), np.cos(line_angle)])
-
-#     def _prep(vs):
-#         vs = np.asarray(vs, float)
-#         vs -= vs.mean(axis=0)
-#         return vs * scale
-
-#     # --- first rhombus -------------------------------------------------------
-#     if templates:
-#         first = _prep(templates[0]["vertices"])
-#         current_is_wide = templates[0]["is_wide"]
-#     else:
-#         ang2 = line_angle + (
-#             2 * np.pi / N_LINE_FAMILIES if shape_ordering[0] else 4 * np.pi / N_LINE_FAMILIES
-#         )
-#         first, _ = create_rhombus(np.zeros(2), line_angle, ang2, scale)
-#         current_is_wide = shape_ordering[0]
-
-#     chain = [(first, current_is_wide)]
-#     front = _extreme_vertices(first, unit_dir, farthest=True)
-
-#     if debug:
-#         _save_chain(chain, unit_dir, k, line_angle, 0, scale)
-
-#     # --- append the rest -----------------------------------------------------
-#     for step, (is_wide, tpl) in enumerate(
-#         zip(shape_ordering[1:], templates[1:] if templates else [None] * (len(shape_ordering) - 1)),
-#         start=1,
-#     ):
-#         if tpl is not None:
-#             temp = _prep(tpl["vertices"])
-#         else:
-#             ang2 = line_angle + (
-#                 2 * np.pi / N_LINE_FAMILIES if is_wide else 4 * np.pi / N_LINE_FAMILIES
-#             )
-#             temp, _ = create_rhombus(np.zeros(2), line_angle, ang2, scale)
-
-#         rear = _extreme_vertices(temp, unit_dir, farthest=False)
-#         shift = np.mean(front, axis=0) - np.mean(rear, axis=0)
-#         moved = [v + shift for v in temp]
-#         chain.append((moved, is_wide))
-#         front = _extreme_vertices(moved, unit_dir, farthest=True)
-
-#         if debug:
-#             _save_chain(chain, unit_dir, k, line_angle, step, scale)
-
-#     # --- final figure --------------------------------------------------------
-#     fig, ax = plt.subplots(figsize=(12, 4))
-#     for verts, is_wide in chain:
-#         ax.add_patch(
-#             Polygon(
-#                 verts,
-#                 facecolor="lightblue" if is_wide else "lightcoral",
-#                 edgecolor="black",
-#                 linewidth=0.8,
-#             )
-#         )
-#     pts = np.vstack([v for verts, _ in chain for v in verts])
-#     pad = 0.5 * scale
-#     ax.set_xlim(pts[:, 0].min() - pad, pts[:, 0].max() + pad)
-#     ax.set_ylim(pts[:, 1].min() - pad, pts[:, 1].max() + pad)
-#     ax.set_aspect("equal")
-#     ax.axis("off")
-#     ax.set_title(f"Line k={k}, angle={np.degrees(line_angle):.1f}° (final)")
-#     os.makedirs("line_chain", exist_ok=True)
-#     fig.savefig(f"line_chain/line_chain_k{k}_a{int(np.degrees(line_angle))}.png", dpi=300, bbox_inches="tight")
-#     plt.close(fig)
-
-
-# -----------------------------------------------------------------------------
 # Neighbourhood + “web” reconstruction
-# -----------------------------------------------------------------------------
 def compute_neighbors(rhombi: List[Dict]) -> Dict[int, set[int]]:
     """Two rhombi are neighbours if they are adjacent along either of their grid lines."""
     for idx, r in enumerate(rhombi):
@@ -346,7 +258,6 @@ def _save_web_frame(placed, rhombi, step, frames, scale):
     frames.append(imageio.imread(fname))
 
 
-
 def build_tiling(
     rhombi: List[Dict],
     neighbours: Dict[int, set[int]],
@@ -356,7 +267,6 @@ def build_tiling(
     gif_outfile: str = "rhombus_web.gif",
 ):
     """Lay the entire tiling by gluing rhombi together along shared edges."""
-    t0 = time.time()
 
     # ---------------------------------------------------------------------
     # ➊  One-off pre-computations
@@ -397,36 +307,37 @@ def build_tiling(
         shift = np.mean(front, axis=0) - np.mean(rear, axis=0)
         placed[neigh_idx] = [v + shift for v in neigh_verts]
 
-
     # seed with first rhombus
     if debug:                                  # <-- NEW
         frames: List[np.ndarray] = []
 
-    # seed with first rhombus
+    # --- seed & O(1) queue ---------------------------------------------------
     seed = 0
-    placed[seed] = _prep(rhombi[seed]["vertices"])
-    queue, seen = [seed], {seed}
-
+    placed[seed] = rhombi[seed]["_verts"]          # reuse cached vertices
+    queue, seen = deque([seed]), {seed}            # << deque instead of list
     step = 0
     if debug:
-        _save_web_frame(placed, rhombi, step, frames, scale)    # <- pass scale
+        _save_web_frame(placed, rhombi, step, frames, scale)
 
-    while queue:
-        idx = queue.pop(0)
-        for nbr in neighbours[idx]:
-            if nbr in seen:
-                continue
-            _place_neighbor(idx, nbr)
-            seen.add(nbr)
-            queue.append(nbr)
+    # --- BFS -----------------------------------------------------------------
+    total = len(rhombi) - 1
+    with tqdm(total=total, desc="Calculating tiling positions") as pbar:
+        while queue:
+            idx = queue.popleft()                      # O(1) instead of pop(0)
+            for nbr in neighbours[idx]:
+                if nbr in seen:
+                    continue
+                _place_neighbor(idx, nbr)
+                seen.add(nbr)
+                queue.append(nbr)
+                pbar.update(1)  # Update progress bar
 
-            if debug:
-                step += 1
-                _save_web_frame(placed, rhombi, step, frames, scale)  # <- pass scale
-
-    t_build_queue = time.time()
+                if debug:
+                    step += 1
+                    _save_web_frame(placed, rhombi, step, frames, scale)
 
     # final plot --------------------------------------------------------------
+    print("Rendering plot...")
     fig, ax = plt.subplots(figsize=(10, 10))
     patches, colours = [], []
     for idx, verts in placed.items():
@@ -446,24 +357,11 @@ def build_tiling(
     ax.set_ylim(pts[:, 1].min() - pad, pts[:, 1].max() + pad)
     ax.set_aspect("equal")
     ax.axis("off")
-    t_make_fig = time.time()
 
     fig.savefig(outfile, dpi=600, bbox_inches="tight")
     plt.close(fig)
 
-    t_save_fig = time.time()
 
-    print(f"{t_save_fig - t_make_fig=}")
-    print(f"{t_make_fig - t_build_queue=}")
-    print(f"{t_build_queue - t0=}")
-
-    # if debug and frames:                       # <-- NEW
-    #     imageio.mimsave(gif_outfile, frames, duration=0.5)
-
-
-# -----------------------------------------------------------------------------
-# Main driver
-# -----------------------------------------------------------------------------
 def main() -> None:
 
     import argparse
@@ -478,8 +376,6 @@ def main() -> None:
     parser.add_argument("--no-color", action="store_true")
 
     args = parser.parse_args()
-
-    t0 = time.time()
 
     global N_LINE_FAMILIES, ADD_ANG, BOX_SCALE, LINEWIDTH
     N_LINE_FAMILIES = args.n_line_families
@@ -499,11 +395,13 @@ def main() -> None:
     # offsets = np.array([1 / np.sqrt(j) for j in range(1, N_LINE_FAMILIES + 1)])
     offsets = np.array(range(N_LINE_FAMILIES)) / 10_000
     # offsets = np.array([(i * np.sqrt(2)) % 1 for i in range(N_LINE_FAMILIES)])
-    t_param = time.time()
 
     # -------------------------------------------------------------------------
     # build geometry
     # -------------------------------------------------------------------------
+
+    print("Generating grid...")
+
     if args.grid == "regular":
         lines = generate_grid_lines(xlim, ylim, offsets, n_line_families=N_LINE_FAMILIES, ang_offset=ADD_ANG)
     elif args.grid == "random":
@@ -516,6 +414,7 @@ def main() -> None:
     os.makedirs(args.out_dir, exist_ok=True)
     _plot_grid(lines, xlim, ylim, os.path.join(args.out_dir, "grid.svg"))
 
+    print("Finding intersections + placing rhombi...")
     intersections = find_intersections(lines, xlim, ylim, offsets)
     rhombi: List[Dict] = []
     for inter in intersections:
@@ -543,44 +442,27 @@ def main() -> None:
 
     # _plot_grid_with_rhombi(lines, rhombi, xlim, ylim, os.path.join(args.out_dir, "grid_rhombi.svg"))
     # _plot_rhombi(rhombi, xlim, ylim, os.path.join(args.out_dir, "rhombi.svg"))
-    t_geom = time.time()
 
     # -------------------------------------------------------------------------
-    # line chains (for every (k, angle) pair)  – optional inspection
+    # actual tiling.
     # -------------------------------------------------------------------------
+    print("Creating tiling...")
     k_angle_groups: Dict[Tuple[int, float], List[Dict]] = defaultdict(list)
     for r in rhombi:
         for k, angle in zip(r["ks"], r["angles"]):
             k_angle_groups[(k, angle)].append(r)
 
-    # for (k, angle), group in k_angle_groups.items():
-    #     dir_vec = np.array([-np.sin(angle), np.cos(angle)])
-    #     group.sort(key=lambda r: np.dot(dir_vec, np.array(r["center"])))
-    #     ordering = [r["is_wide"] for r in group]
-    #     build_chain(ordering, angle, k, templates=group)  # creates PNGs in ./line_chain/
-
-    # -------------------------------------------------------------------------
-    # actual tiling
-    # -------------------------------------------------------------------------
-
     neigh = compute_neighbors(rhombi)
     build_tiling(rhombi, neigh, debug=False, outfile=os.path.join(args.out_dir, "tiling.svg"))
-
-    t_tile = time.time()
-
-    print(f"{t_tile - t_geom=}")
-    print(f"{t_geom - t_param=}")
-    tot_time = t_tile - t0
-    print(f"{tot_time=}")
 
     # -------------------------------------------------------------------------
     # console summary
     # -------------------------------------------------------------------------
-    from collections import Counter
-    cnt = Counter(round(r["smallest_angle"] * 180 / np.pi, 1) for r in rhombi)
-    print("Rhombi by smallest internal angle:")
-    for ang, n in sorted(cnt.items()):
-        print(f"  {ang:>5.1f}° : {n}")
+    # from collections import Counter
+    # cnt = Counter(round(r["smallest_angle"] * 180 / np.pi, 1) for r in rhombi)
+    # print("Rhombi by smallest internal angle:")
+    # for ang, n in sorted(cnt.items()):
+    #     print(f"  {ang:>5.1f}° : {n}")
 
 
 # -----------------------------------------------------------------------------
