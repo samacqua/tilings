@@ -1,129 +1,439 @@
-#!/usr/bin/env python3
-"""
-De Bruijn multigrid — lines with rhombi at intersections
-=======================================================
-Draws *n* equally‑spaced families of parallel lines (Kevin Brown’s multigrid) and
-places a tiny rhombus at every intersection.  Each rhombus’s sides are normal to
-— i.e. perpendicular to — the two line families that meet there, so its edges
-run along the normals *nᵢ* and *nⱼ* of those families.
-
-Usage
------
-$ python de_bruijn_tiling.py          # classic 5‑direction Penrose multigrid
-$ python de_bruijn_tiling.py 7 8      # 7‑direction grid, moderate extent
-
-Optional flags
---------------
---lw <float>   line width for the infinite grid lines         (default 1.0)
---rh <float>   rhombus size = half‑edge length in grid units  (default 0.4)
-"""
-import argparse
 import numpy as np
+from collections import defaultdict
 import matplotlib.pyplot as plt
+from matplotlib.patches import Polygon
+import os
 
+N_LINE_FAMILIES = 5
 
-def multigrid_rhombi(
-    n: int = 5,
-    k: int = 10,
-    *,
-    lw: float = 1.0,
-    rh: float = 0.4,
-) -> None:
-    """Draw multigrid lines and a rhombus at every intersection.
-
-    Parameters
-    ----------
-    n   : int
-        Number of line families (directions).
-    k   : int
-        Half‑count of lines in each family (total 2k + 1).
-    lw  : float
-        Matplotlib line width for grid lines.
-    rh  : float
-        Rhombus half‑edge length measured along each family normal.
+def generate_grid_lines(xlim, ylim, offsets):
+    """Generates a grid of lines filling x=0-xlim, y=0-ylim from each of N_LINE_FAMILIES families.
+    
+    Each line family is an evenly spaced angle (e.g. if N_LINE_FAMILIES=5,
+    angle between is 2*pi/5). 
     """
-    # Unit normals n̂ and tangents t̂ for each direction
-    angles = np.arange(n) * 2 * np.pi / n
-    normals = np.column_stack((-np.sin(angles), np.cos(angles)))
-    tangents = np.column_stack((np.cos(angles), np.sin(angles)))
 
-    ks = np.arange(-k, k + 1)
+    lines = []
+    for j in range(N_LINE_FAMILIES):
+        angle = j * 2 * np.pi / N_LINE_FAMILIES
+        cos_a, sin_a = np.cos(angle), np.sin(angle)
+        
+        # Determine range of k values needed to show all lines in
+        # family that fall within the grid.
+        corners = [(xlim[0], ylim[0]), (xlim[1], ylim[0]), 
+                   (xlim[0], ylim[1]), (xlim[1], ylim[1])]
+        
+        k_vals = []
+        for x, y in corners:
+            k_vals.append(x * cos_a + y * sin_a + offsets[j])
+        k_min, k_max = int(np.floor(min(k_vals))), int(np.ceil(max(k_vals)))
+        
+        # For each line in the family, find the start and end point on the bounding box.
+        for k in range(k_min - 1, k_max + 2):
 
-    # 2×2 inverses for solving nᵢ·x = kᵢ, nⱼ·x = kⱼ
-    inv = {
-        (i, j): np.linalg.inv(np.stack((normals[i], normals[j])))
-        for i in range(n)
-        for j in range(i + 1, n)
-    }
+            # Find intersection with bounding box.
+            # Line equation: x*cos(a) + y*sin(a) + offset = k
+            if abs(sin_a) > 1e-10:
+                # Find x values at y boundaries
+                x1 = (k - offsets[j] - ylim[0] * sin_a) / cos_a if abs(cos_a) > 1e-10 else None
+                x2 = (k - offsets[j] - ylim[1] * sin_a) / cos_a if abs(cos_a) > 1e-10 else None
+            
+            if abs(cos_a) > 1e-10:
+                # Find y values at x boundaries
+                y1 = (k - offsets[j] - xlim[0] * cos_a) / sin_a if abs(sin_a) > 1e-10 else None
+                y2 = (k - offsets[j] - xlim[1] * cos_a) / sin_a if abs(sin_a) > 1e-10 else None
+            
+            points = []
+            
+            # Check intersections with boundaries
+            if abs(sin_a) > 1e-10 and x1 is not None and xlim[0] <= x1 <= xlim[1]:
+                points.append((x1, ylim[0]))
+            if abs(sin_a) > 1e-10 and x2 is not None and xlim[0] <= x2 <= xlim[1]:
+                points.append((x2, ylim[1]))
+            if abs(cos_a) > 1e-10 and y1 is not None and ylim[0] <= y1 <= ylim[1]:
+                points.append((xlim[0], y1))
+            if abs(cos_a) > 1e-10 and y2 is not None and ylim[0] <= y2 <= ylim[1]:
+                points.append((xlim[1], y2))
+            
+            if len(points) >= 2:
+                lines.append({
+                    'line_family': j,
+                    'k': k,
+                    'angle': angle,
+                    'points': points[:2]
+                })
+    
+    return lines
 
-    # Collect all intersection points once to size the plot
-    pts = np.concatenate(
-        [
-            (inv[i, j]
-             @ np.stack(np.meshgrid(ks, ks, indexing="ij")).reshape(2, -1))
-            for i, j in inv
-        ],
-        axis=1,
-    ).T
+def find_intersections(lines, xlim, ylim, offsets):
+    """Find all pairwise intersections of grid lines."""
+    intersections = []
+    
+    for i, line1 in enumerate(lines):
+        for j, line2 in enumerate(lines[i+1:], i+1):
+            # Lines from the same family will never intersect.
+            if line1['line_family'] == line2['line_family']:
+                continue
+            
+            # Solve for intersection
+            a1 = line1['angle']
+            a2 = line2['angle']
+            k1 = line1['k'] - offsets[line1['line_family']]
+            k2 = line2['k'] - offsets[line2['line_family']]
+            
+            cos1, sin1 = np.cos(a1), np.sin(a1)
+            cos2, sin2 = np.cos(a2), np.sin(a2)
+            
+            det = cos1 * sin2 - cos2 * sin1
+            if abs(det) < 1e-10:
+                continue
+            
+            x = (k1 * sin2 - k2 * sin1) / det
+            y = (k2 * cos1 - k1 * cos2) / det
+            
+            if xlim[0] <= x <= xlim[1] and ylim[0] <= y <= ylim[1]:
+                intersections.append({
+                    'point': (x, y),
+                    'sets': (line1['line_family'], line2['line_family']),
+                    'angles': (a1, a2),
+                    'ks': (line1["k"], line2["k"])
+                })
+    
+    return intersections
 
-    R = np.linalg.norm(pts, axis=1).max() * 1.25  # radius for line extents
+def create_rhombus(center, angle1, angle2, scale=0.1):
+    """Create a rhombus at intersection of two grid lines."""
 
-    fig, ax = plt.subplots()
+    # The rhombus has edges parallel to the grid lines
+    # Direction vectors along the grid lines
+    angle1 += np.pi / 2
+    angle2 += np.pi / 2
+    d1 = np.array([-np.sin(angle1), np.cos(angle1)])
+    d2 = np.array([-np.sin(angle2), np.cos(angle2)])
+    
+    # Four vertices of rhombus: center + combinations of ±scale*d1 and ±scale*d2
+    vertices = [
+        center + scale * d1 + scale * d2,   # top
+        center - scale * d1 + scale * d2,   # right
+        center - scale * d1 - scale * d2,   # bottom
+        center + scale * d1 - scale * d2    # left
+    ]
+    
+    # Determine if wide or thin rhombus based on angle difference
+    angle_diff = abs(angle2 - angle1)
+    if angle_diff > np.pi:
+        angle_diff = 2 * np.pi - angle_diff
+    
+    # Wide rhombus has angle diff of 2π/N_LINE_FAMILIES, thin has 4π/N_LINE_FAMILIES
+    is_wide = abs(angle_diff - 2 * np.pi / N_LINE_FAMILIES) < abs(angle_diff - 4 * np.pi / N_LINE_FAMILIES)
+    
+    return vertices, is_wide
 
-    # Draw the infinite grid lines
-    for i in range(n):
-        nvec, tvec = normals[i], tangents[i]
-        for ki in ks:
-            p0 = nvec * ki  # a point on this line
-            seg = np.vstack((p0 - R * tvec, p0 + R * tvec))
-            ax.plot(seg[:, 0], seg[:, 1], lw=lw, color="k")
+# Set up parameters
+xlim = (-10, 10)
+ylim = (-10, 10)
+offsets = np.array([1/np.sqrt(j) for j in range(1, N_LINE_FAMILIES+1)])
 
-    # Draw a rhombus at every pair‑wise intersection
-    for (i, j), M in inv.items():
-        n_i, n_j = normals[i], normals[j]
-        d_i = 0.5 * rh * n_i
-        d_j = 0.5 * rh * n_j
+# Generate grid lines.
+lines = generate_grid_lines(xlim, ylim, offsets=offsets)
 
-        grid = M @ np.stack(np.meshgrid(ks, ks, indexing="ij")).reshape(2, -1)
-        for P in grid.T:
-            poly = np.vstack(
-                (
-                    P + d_i + d_j,
-                    P - d_i + d_j,
-                    P - d_i - d_j,
-                    P + d_i - d_j,
-                    P + d_i + d_j,
-                )
-            )
-            ax.plot(poly[:, 0], poly[:, 1], linewidth=0.6, color="tab:blue")
+# Find intersections
+intersections = find_intersections(lines, xlim, ylim, offsets)
 
-    ax.set_aspect("equal")
-    ax.axis("off")
-    plt.show()
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(
-        description="De Bruijn multigrid with rhombi at every intersection."
+# Create rhombi
+rhombi = []
+for inter in intersections:
+    vertices, is_wide = create_rhombus(
+        np.array(inter['point']), 
+        inter['angles'][0], 
+        inter['angles'][1]
     )
-    parser.add_argument(
-        "n",
-        nargs="?",
-        type=int,
-        default=5,
-        help="number of line families (directions)",
-    )
-    parser.add_argument(
-        "k",
-        nargs="?",
-        type=int,
-        default=10,
-        help="half‑count of lines per family",
-    )
-    parser.add_argument("--lw", type=float, default=1.0, help="grid line width")
-    parser.add_argument(
-        "--rh", type=float, default=0.4, help="rhombus size (half‑edge length)"
-    )
-    args = parser.parse_args()
+    mean_y = np.mean([x[0] for x in vertices])
+    mean_x = np.mean([x[1] for x in vertices])
+    rhombi.append({
+        'vertices': vertices,
+        'is_wide': is_wide,
+        'center': inter['point'],
+        'sets': inter['sets'],
+        'angles': inter['angles'],
+        "ks": inter["ks"],
+        'midpoint': (mean_y, mean_x)
+    })
 
-    multigrid_rhombi(args.n, args.k, lw=args.lw, rh=args.rh)
+# Figure 1: Just the grid lines
+fig1, ax1 = plt.subplots(1, 1, figsize=(10, 10))
+for line in lines:
+    if len(line['points']) >= 2:
+        x_vals = [p[0] for p in line['points']]
+        y_vals = [p[1] for p in line['points']]
+        # ax1.plot(x_vals, y_vals, "k-", linewidth=0.5*(abs(line["k"])+1), alpha=0.7)
+        ax1.plot(x_vals, y_vals, "k-", linewidth=0.5, alpha=0.7)
+ax1.set_xlim(xlim)
+ax1.set_ylim(ylim)
+ax1.set_aspect('equal')
+ax1.set_title('de Bruijn Grid Lines')
+ax1.grid(False)
+ax1.legend()
+plt.savefig('debruijn_grid.png', dpi=150, bbox_inches='tight')
+plt.close()
+
+# Figure 2: Grid lines with rhombi overlaid
+fig2, ax2 = plt.subplots(1, 1, figsize=(10, 10))
+selective_k = 11
+selective_angle = 2*np.pi / 5
+# selective_k, selective_angle = None, None
+for line in lines:
+    if len(line['points']) >= 2:
+        x_vals = [p[0] for p in line['points']]
+        y_vals = [p[1] for p in line['points']]
+        linewidth = 0.5
+        if selective_angle is not None and line["angle"] != selective_angle:
+            continue
+        if selective_k is not None and line["k"] != selective_k:
+            continue
+        ax2.plot(x_vals, y_vals, 'k-', linewidth=0.5, alpha=0.5)
+
+for rhombus in rhombi:
+    should_skip = True
+    for a, k in zip(rhombus["angles"], rhombus["ks"]):
+        ang_match, k_match = True, True
+        if selective_angle is not None and selective_angle != a:
+            ang_match = False
+        if selective_k is not None and selective_k != k:
+            k_match = False
+        if ang_match and k_match:
+            should_skip = False
+            break
+    if should_skip:
+        continue
+    print([np.degrees(a) for a in rhombus["angles"]])
+    print(rhombus["ks"])
+    vertices = rhombus['vertices']
+    color = 'lightblue' if rhombus['is_wide'] else 'lightcoral'
+    poly = Polygon(vertices, facecolor=color, edgecolor='black', 
+                   linewidth=0.8, alpha=0.7)
+    # if 11 in rho
+    # breakpoint()
+    ax2.add_patch(poly)
+
+ax2.set_xlim(xlim)
+ax2.set_ylim(ylim)
+ax2.set_aspect('equal')
+ax2.set_title('de Bruijn Grid with Rhombi')
+ax2.grid(True, alpha=0.3)
+plt.savefig('debruijn_grid_rhombi.png', dpi=150, bbox_inches='tight')
+plt.close()
+
+# Figure 3: Just the rhombi
+fig3, ax3 = plt.subplots(1, 1, figsize=(10, 10))
+for rhombus in rhombi:
+    vertices = rhombus['vertices']
+    color = 'lightblue' if rhombus['is_wide'] else 'lightcoral'
+    poly = Polygon(vertices, facecolor=color, edgecolor='black', 
+                   linewidth=0.8)
+    ax3.add_patch(poly)
+
+ax3.set_xlim(xlim)
+ax3.set_ylim(ylim)
+ax3.set_aspect('equal')
+ax3.set_title('Penrose Tiling (Rhombus Pattern)')
+ax3.grid(False)
+ax3.axis('off')
+plt.savefig('penrose_tiling.png', dpi=150, bbox_inches='tight')
+plt.close()
+
+k_angle_points = {}
+for r in rhombi:
+    for k, angle in zip(r["ks"], r["angles"]):
+        k_angle_points.setdefault((k, angle), []).append(r)
+
+def _extreme_vertices(vertices, direction, farthest=True):
+    """Return the two vertices having the min/max projection on `direction`."""
+    proj = [np.dot(v, direction) for v in vertices]
+    extreme_val = max(proj) if farthest else min(proj)
+    return [v for v, p in zip(vertices, proj) if np.isclose(p, extreme_val)]
+
+
+# ---------------------------------------------------------------------------
+# Helper: build a contiguous rhombus chain and save it as a PNG
+# ---------------------------------------------------------------------------
+def build_chain(shape_ordering, line_angle, k, scale=1.0):
+    """
+    shape_ordering : list[bool]  (True → wide, False → thin)
+    line_angle     : float       (radians, direction of the line family)
+    tag            : tuple       (k, angle) – used in filename / title
+    """
+    unit_dir = np.array([-np.sin(line_angle), np.cos(line_angle)])
+
+    # -- first rhombus at origin ------------------------------------------------
+    angle2 = line_angle + (2*np.pi/N_LINE_FAMILIES if shape_ordering[0]
+                           else 4*np.pi/N_LINE_FAMILIES)
+    first_verts, _ = create_rhombus(np.zeros(2), line_angle, angle2, scale=scale)
+    chain = [(first_verts, shape_ordering[0])]
+    front_edge = _extreme_vertices(first_verts, unit_dir, farthest=True)
+
+    # -- grow chain -------------------------------------------------------------
+    for is_wide in shape_ordering[1:]:
+        angle2 = line_angle + (2*np.pi/N_LINE_FAMILIES if is_wide
+                               else 4*np.pi/N_LINE_FAMILIES)
+        temp_verts, _ = create_rhombus(np.zeros(2), line_angle, angle2, scale=scale)
+
+        rear_edge = _extreme_vertices(temp_verts, unit_dir, farthest=False)
+        shift = np.mean(front_edge, axis=0) - np.mean(rear_edge, axis=0)
+        moved = [v + shift for v in temp_verts]
+
+        chain.append((moved, is_wide))
+        front_edge = _extreme_vertices(moved, unit_dir, farthest=True)
+
+    # -- plot -------------------------------------------------------------------
+    fig, ax = plt.subplots(figsize=(12, 4))
+    for verts, is_wide in chain:
+        ax.add_patch(Polygon(verts,
+                             facecolor='lightblue' if is_wide else 'lightcoral',
+                             edgecolor='black', linewidth=0.8))
+    pts = np.vstack([v for verts, _ in chain for v in verts])
+    pad = 0.5 * scale
+    ax.set_xlim(pts[:, 0].min() - pad, pts[:, 0].max() + pad)
+    ax.set_ylim(pts[:, 1].min() - pad, pts[:, 1].max() + pad)
+    ax.set_aspect('equal')
+    ax.axis('off')
+    ax.set_title(f'Line k={k}, angle={np.degrees(angle):.1f}°')
+    fname = f'line_chain/line_chain_k{k}_a{int(np.degrees(angle))}.png'
+    os.makedirs("line_chain", exist_ok=True)
+    plt.savefig(fname, dpi=150, bbox_inches='tight')
+    plt.close()
+
+
+# ---------------------------------------------------------------------------
+# Build & plot a chain for every (k, angle) pair
+# ---------------------------------------------------------------------------
+for (k, angle), group in k_angle_points.items():
+    # order rhombi along the actual line direction
+    dir_vec = np.array([-np.sin(angle), np.cos(angle)])
+    group.sort(key=lambda r: np.dot(dir_vec, np.array(r['center'])))
+    angle_deg = angle / (2*np.pi) * 360
+    print(f"{angle_deg=} {dir_vec=}")
+    ordering = [r['is_wide'] for r in group]
+
+    build_chain(ordering, angle, k)
+    break
+
+
+
+
+# ---------------------------------------------------------------------------
+# 1.  Build a neighbour dictionary
+# ---------------------------------------------------------------------------
+def compute_neighbors(rhombi):
+    """
+    Returns
+    -------
+    dict[int, set[int]]
+        rhombus-index → indices of its neighbours
+    Two rhombi are neighbours when they are consecutive along either of the
+    two grid-lines that define them (same (k, angle) pair).
+    """
+    # Tag every rhombus with an index we can reference later
+    for idx, r in enumerate(rhombi):
+        r['idx'] = idx
+
+    # --- group rhombi by each (k, angle) pair they belong to -----------------
+    groups = defaultdict(list)
+    for r in rhombi:
+        for k, a in zip(r['ks'], r['angles']):
+            groups[(k, a)].append(r)
+
+    # --- sort the rhombi inside every line-group -----------------------------
+    for (k, a), grp in groups.items():
+        direction = np.array([-np.sin(a), np.cos(a)])   # unit vector of the line
+        grp.sort(key=lambda r: np.dot(direction, r['center']))
+
+    # --- collect neighbours ---------------------------------------------------
+    neigh = {r['idx']: set() for r in rhombi}
+    for grp in groups.values():
+        for j, r in enumerate(grp):
+            if j > 0:
+                neigh[r['idx']].add(grp[j-1]['idx'])
+            if j < len(grp) - 1:
+                neigh[r['idx']].add(grp[j+1]['idx'])
+    return neigh
+
+
+# ---------------------------------------------------------------------------
+# 2.  Plot the “web” (rhombi + neighbour links)
+# ---------------------------------------------------------------------------
+def build_web(rhombi, neighbours, scale=1.0, outfile='rhombus_web.png'):
+    """
+    Re-lay the full tiling by gluing each rhombus to its neighbours.
+    Uses breadth-first propagation starting from rhombi[0].
+    """
+    placed = {}                                # idx → list[vertices]
+
+    # --- helper --------------------------------------------------------------
+    def _place_neighbor(base_idx, neigh_idx):
+        base_verts = placed[base_idx]
+        r_base, r_neigh = rhombi[base_idx], rhombi[neigh_idx]
+
+        # angle common to both rhombi (defines the shared edge)
+        shared_angle = next(a for a in r_base['angles'] if a in r_neigh['angles'])
+        other_angle  = r_neigh['angles'][0] if r_neigh['angles'][1] == shared_angle else r_neigh['angles'][1]
+
+        # template (unshifted) neighbour
+        neigh_verts, _ = create_rhombus(np.zeros(2), shared_angle, other_angle, scale=scale)
+
+        # direction along the shared grid-line
+        d = np.array([-np.sin(shared_angle), np.cos(shared_angle)])
+
+        # decide which edge is front / rear w.r.t. base → neighbour direction
+        sign = np.sign(np.dot(np.array(r_neigh['center']) - np.array(r_base['center']), d))
+        sign = 1 if sign >= 0 else -1     # guard tiny eps
+
+        front_edge  = _extreme_vertices(base_verts,  d, farthest=(sign > 0))
+        rear_edge_n = _extreme_vertices(neigh_verts, d, farthest=(sign < 0))
+
+        shift = np.mean(front_edge, axis=0) - np.mean(rear_edge_n, axis=0)
+        placed[neigh_idx] = [v + shift for v in neigh_verts]
+
+    # --- seed with first rhombus --------------------------------------------
+    s0 = 0
+    a0, a1 = rhombi[s0]['angles']
+    placed[s0], _ = create_rhombus(np.zeros(2), a0, a1, scale=scale)
+
+    queue, seen = [s0], {s0}
+    while queue:
+        idx = queue.pop(0)
+        for nbr in neighbours[idx]:
+            if nbr in seen:
+                continue
+            _place_neighbor(idx, nbr)
+            seen.add(nbr)
+            queue.append(nbr)
+
+    # --- plot ----------------------------------------------------------------
+    fig, ax = plt.subplots(figsize=(10, 10))
+    for idx, verts in placed.items():
+        ax.add_patch(Polygon(verts,
+                             facecolor='lightblue' if rhombi[idx]['is_wide'] else 'lightcoral',
+                             edgecolor='black', linewidth=0.8))
+    pts = np.vstack([v for verts in placed.values() for v in verts])
+    pad = 0.5 * scale
+    ax.set_xlim(pts[:, 0].min() - pad, pts[:, 0].max() + pad)
+    ax.set_ylim(pts[:, 1].min() - pad, pts[:, 1].max() + pad)
+    ax.set_aspect('equal')
+    ax.axis('off')
+    ax.set_title('Penrose Web – all neighbours touching')
+    plt.savefig(outfile, dpi=150, bbox_inches='tight')
+    plt.close()
+
+neighbours = compute_neighbors(rhombi)
+print(f"Neighbour web built – average degree "
+      f"{np.mean([len(v) for v in neighbours.values()]):.2f}")
+
+build_web(rhombi, neighbours)
+
+
+print(f"Generated {len(lines)} grid lines")
+print(f"Found {len(intersections)} intersections")
+print(f"Created {len(rhombi)} rhombi")
+print(f"Wide rhombi: {sum(1 for r in rhombi if r['is_wide'])}")
+print(f"Thin rhombi: {sum(1 for r in rhombi if not r['is_wide'])}")
