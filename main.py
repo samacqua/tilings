@@ -14,13 +14,14 @@ from __future__ import annotations
 import os
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import List, Tuple, Dict
+from typing import List, Tuple, Dict, Optional
 import imageio.v2 as imageio
 
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.patches import Polygon
 
+from grid_samplers import generate_grid_lines, generate_random_grid_lines, generate_random_angle_grid_lines
 # -----------------------------------------------------------------------------
 # Configuration
 # -----------------------------------------------------------------------------
@@ -54,87 +55,7 @@ class Rhombus:
 # -----------------------------------------------------------------------------
 # Geometry helpers
 # -----------------------------------------------------------------------------
-def generate_grid_lines(
-    xlim: Tuple[float, float],
-    ylim: Tuple[float, float],
-    offsets: np.ndarray,
-) -> List[Dict]:
-    """
-    Fill the bounding box with the N = N_LINE_FAMILIES sets of parallel lines.
-    Returns a list of dictionaries – each dict fully describes a segment that
-    lies inside the box.
-    """
-    lines: List[Dict] = []
-    for j in range(N_LINE_FAMILIES):
-        angle           = j * np.pi / N_LINE_FAMILIES + ADD_ANG
-        print(f"angle={angle / np.pi} $\pi$")
-        cos_a, sin_a    = np.cos(angle), np.sin(angle)
 
-        # --- index range k_min … k_max so that every visible line is included
-        corners = [
-            (xlim[0], ylim[0]),
-            (xlim[1], ylim[0]),
-            (xlim[0], ylim[1]),
-            (xlim[1], ylim[1]),
-        ]
-        k_vals = [x * cos_a + y * sin_a + offsets[j] for x, y in corners]
-        k_min, k_max = int(np.floor(min(k_vals))), int(np.ceil(max(k_vals)))
-
-        # --- create the clipped segment for each k -----------------------
-        for k in range(k_min - 1, k_max + 2):
-
-            # Handle special cases for vertical and horizontal lines first
-            if abs(cos_a) < EPS:
-                y = (k - offsets[j]) / sin_a
-                if ylim[0] <= y <= ylim[1]:
-                    lines.append(
-                        dict(
-                            line_family=j, k=k, angle=angle,
-                            points=[(xlim[0], y), (xlim[1], y)],
-                        )
-                    )
-                continue
-
-            if abs(sin_a) < EPS:
-                x = (k - offsets[j]) / cos_a
-                if xlim[0] <= x <= xlim[1]:
-                    lines.append(
-                        dict(
-                            line_family=j, k=k, angle=angle,
-                            points=[(x, ylim[0]), (x, ylim[1])],
-                        )
-                    )
-                continue
-
-            # line equation: x·cos(a) + y·sin(a) + offset = k
-            points: List[Tuple[float, float]] = []
-
-            if abs(sin_a) > EPS:                             # intersect with y-const
-                x1 = (k - offsets[j] - ylim[0] * sin_a) / cos_a if abs(cos_a) > EPS else None
-                x2 = (k - offsets[j] - ylim[1] * sin_a) / cos_a if abs(cos_a) > EPS else None
-                if x1 is not None and xlim[0] <= x1 <= xlim[1]:
-                    points.append((x1, ylim[0]))
-                if x2 is not None and xlim[0] <= x2 <= xlim[1]:
-                    points.append((x2, ylim[1]))
-
-            if abs(cos_a) > EPS:                             # intersect with x-const
-                y1 = (k - offsets[j] - xlim[0] * cos_a) / sin_a if abs(sin_a) > EPS else None
-                y2 = (k - offsets[j] - xlim[1] * cos_a) / sin_a if abs(sin_a) > EPS else None
-                if y1 is not None and ylim[0] <= y1 <= ylim[1]:
-                    points.append((xlim[0], y1))
-                if y2 is not None and ylim[0] <= y2 <= ylim[1]:
-                    points.append((xlim[1], y2))
-
-            if len(points) >= 2:
-                lines.append(
-                    dict(
-                        line_family=j,
-                        k=k,
-                        angle=angle,
-                        points=points[:2],
-                    )
-                )
-    return lines
 
 
 def find_intersections(
@@ -530,6 +451,8 @@ def main() -> None:
     parser.add_argument("--box-scale", "-B", type=float, default=5)
     parser.add_argument("--line-width", "-L", type=float, default=0.8)
     parser.add_argument("--out-dir", "-O", type=str, default="out")
+    parser.add_argument("--grid", "-G", type=str, default="regular")
+    parser.add_argument("--no-color", action="store_true")
 
     args = parser.parse_args()
 
@@ -550,21 +473,32 @@ def main() -> None:
     # no two of them sum to an integer,
     # it is impossible for three of the grid lines to intersect at any point.
     # offsets = np.array([1 / np.sqrt(j) for j in range(1, N_LINE_FAMILIES + 1)])
-    offsets = np.array([0.01 * i for i in range(N_LINE_FAMILIES)])
+    offsets = np.array(range(N_LINE_FAMILIES)) / 10_000
+    offsets = np.array([(i * np.sqrt(2)) % 1 for i in range(N_LINE_FAMILIES)])
 
     # -------------------------------------------------------------------------
-    # 1. build geometry
+    # build geometry
     # -------------------------------------------------------------------------
-    lines         = generate_grid_lines(xlim, ylim, offsets)
+    if args.grid == "regular":
+        lines = generate_grid_lines(xlim, ylim, offsets, n_line_families=N_LINE_FAMILIES, ang_offset=ADD_ANG)
+    elif args.grid == "random":
+        lines = generate_random_grid_lines(xlim, ylim, N_LINE_FAMILIES)
+    elif args.grid == "random-ang":
+        lines = generate_random_angle_grid_lines(xlim, ylim, offsets, N_LINE_FAMILIES)
+    else:
+        raise ValueError
+
+    os.makedirs(args.out_dir, exist_ok=True)
+    _plot_grid(lines, xlim, ylim, os.path.join(args.out_dir, "grid.svg"))
+
     intersections = find_intersections(lines, xlim, ylim, offsets)
-
     rhombi: List[Dict] = []
     for inter in intersections:
         verts, angle = create_rhombus(np.array(inter["point"]), *inter["angles"])
         rhombi.append(
             dict(
                 vertices=verts,
-                smallest_angle=angle,          # <<< store numerical value
+                smallest_angle=angle,
                 center=inter["point"],
                 sets=inter["sets"],
                 angles=inter["angles"],
@@ -577,18 +511,16 @@ def main() -> None:
     palette = plt.cm.Set3(np.linspace(0, 1, len(unique_angles)))
     angle_to_colour = {a: palette[i] for i, a in enumerate(unique_angles)}
     for r in rhombi:
-        r["color"] = angle_to_colour[round(r["smallest_angle"], num_dec_bucket)]
+        if args.no_color:
+            r["color"] = "white"
+        else:
+            r["color"] = angle_to_colour[round(r["smallest_angle"], num_dec_bucket)]
+
+    _plot_grid_with_rhombi(lines, rhombi, xlim, ylim, os.path.join(args.out_dir, "grid_rhombi.svg"))
+    _plot_rhombi(rhombi, xlim, ylim, os.path.join(args.out_dir, "rhombi.svg"))
 
     # -------------------------------------------------------------------------
-    # 2. plotting
-    # -------------------------------------------------------------------------
-    os.makedirs(args.out_dir, exist_ok=True)
-    _plot_grid(lines, xlim, ylim, os.path.join(args.out_dir, "grid.png"))
-    _plot_grid_with_rhombi(lines, rhombi, xlim, ylim, os.path.join(args.out_dir, "grid_rhombi.png"))
-    _plot_rhombi(rhombi, xlim, ylim, os.path.join(args.out_dir, "rhombi.png"))
-
-    # -------------------------------------------------------------------------
-    # 3. line chains (for every (k, angle) pair)  – optional inspection
+    # line chains (for every (k, angle) pair)  – optional inspection
     # -------------------------------------------------------------------------
     k_angle_groups: Dict[Tuple[int, float], List[Dict]] = defaultdict(list)
     for r in rhombi:
@@ -602,13 +534,13 @@ def main() -> None:
     #     build_chain(ordering, angle, k, templates=group)  # creates PNGs in ./line_chain/
 
     # -------------------------------------------------------------------------
-    # 4. neighbour web
+    # actual tiling
     # -------------------------------------------------------------------------
     neigh = compute_neighbors(rhombi)
-    build_web(rhombi, neigh, debug=False, outfile=os.path.join(args.out_dir, "tiling.png"))
+    build_web(rhombi, neigh, debug=False, outfile=os.path.join(args.out_dir, "tiling.svg"))
 
     # -------------------------------------------------------------------------
-    # 5. console summary
+    # console summary
     # -------------------------------------------------------------------------
     from collections import Counter
     cnt = Counter(round(r["smallest_angle"] * 180 / np.pi, 1) for r in rhombi)
