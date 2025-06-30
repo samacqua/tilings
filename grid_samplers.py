@@ -1,6 +1,7 @@
 
 from typing import List, Tuple, Dict, Optional
 import numpy as np
+import itertools
 
 EPS = 1e-10
 
@@ -213,5 +214,133 @@ def generate_random_angle_grid_lines(
             if len(pts) >= 2:
                 lines.append(dict(line_family=j, k=k, angle=angle,
                                   points=pts[:2]))    # exactly 2 points kept
+
+    return lines
+
+from typing import List, Tuple, Dict, Optional
+import numpy as np
+
+EPS = 1e-10          # keep the constant you already use
+
+
+# ---------------------------------------------------------------------------
+#  Main routine
+# ---------------------------------------------------------------------------
+def generate_grid_lines_from_ncube_projection(
+    xlim: Tuple[float, float],
+    ylim: Tuple[float, float],
+    n_dim: int = 5,
+    proj: Optional[np.ndarray] = None,
+    tol_dir: float = 1e-5,
+    tol_k:   float = 1e-6,
+    rng: Optional[np.random.Generator] = None,
+) -> List[Dict]:
+    """
+    1.  Sample (or take) an `n_dim × 2` projection matrix.
+    2.  Project the vertices of the `n_dim`-cube {−1, +1}^n.
+    3.  Group its edges by *parallel* direction in 2-D.
+    4.  For each direction-family, gather all unique offsets k so that
+        the infinite line  x·cos(a)+y·sin(a)=k passes through a projected
+        vertex.  Clip every such line to the rectangle (`xlim`×`ylim`) and
+        add it to the output.
+
+    The returned structure matches `generate_grid_lines`, with
+    *line_family* = index of the direction family, *k* = running index of
+    that offset inside the family, *angle* in **radians**, and *points*
+    = the two border intersections kept in order of discovery.
+    """
+    if rng is None:
+        rng = np.random.default_rng()
+
+    # ------------------------------------------------------------------ build vertices, edges
+    verts = np.array(list(itertools.product([-1, 1], repeat=n_dim)))         # 2^n×n
+    edges = [(i, i ^ (1 << bit))                                             # XOR = flip 1 bit
+             for i in range(2 ** n_dim)
+             for bit in range(n_dim)
+             if i < (i ^ (1 << bit))]
+
+    # ------------------------------------------------------------------ projection matrix
+    if proj is None:
+        # random orthonormal n×2 (QR)
+        Q, _ = np.linalg.qr(rng.standard_normal((n_dim, n_dim)))
+        proj = Q[:, :2]                                                      # n×2
+
+    pts2d = verts @ proj                                                     # 2^n×2
+
+    # ------------------------------------------------------------------ bucket edges by direction
+    families: List[np.ndarray] = []         # representative unit direction of each family
+    family_edges: List[List[Tuple[int, int]]] = []  # edges belonging to each family
+
+    def canonical(v: np.ndarray) -> np.ndarray:
+        """Unit-length vector with a deterministic global sign."""
+        v = v / np.linalg.norm(v)
+        if abs(v[0]) < EPS:
+            return -v if v[1] < 0 else v
+        return -v if v[0] < 0 else v
+
+    for i, j in edges:
+        d = canonical(pts2d[j] - pts2d[i])
+        for idx, g in enumerate(families):
+            if abs(np.dot(d, g)) > 1 - tol_dir:          # parallel → same bucket
+                family_edges[idx].append((i, j))
+                break
+        else:                                            # start new bucket
+            families.append(d)
+            family_edges.append([(i, j)])
+
+    # ------------------------------------------------------------------ produce clipped segments
+    lines: List[Dict] = []
+
+    for fam_idx, (d, edges_in_fam) in enumerate(zip(families, family_edges)):
+        cos_a, sin_a = d                                # direction components
+        angle = float(np.arctan2(sin_a, cos_a))         # orientation in radians
+
+        # --- collect all offsets k := x·cos + y·sin that pass through vertices
+        k_values = []
+        for i, _ in edges_in_fam:                       # one vertex per edge is enough
+            k_raw = float(np.dot(pts2d[i], d))
+            # merge values closer than tol_k
+            for k_stored in k_values:
+                if abs(k_raw - k_stored) < tol_k:
+                    break
+            else:
+                k_values.append(k_raw)
+
+        # ---------------------------------------------------------------- clip every infinite line
+        for k_idx, k_val in enumerate(sorted(k_values)):
+            pts: List[Tuple[float, float]] = []
+
+            # intersections with y = const borders
+            if abs(sin_a) > EPS:
+                for y in ylim:
+                    x = (k_val - y * sin_a) / cos_a if abs(cos_a) > EPS else None
+                    if x is not None and xlim[0] - EPS <= x <= xlim[1] + EPS:
+                        pts.append((x, y))
+
+            # intersections with x = const borders
+            if abs(cos_a) > EPS:
+                for x in xlim:
+                    y = (k_val - x * cos_a) / sin_a if abs(sin_a) > EPS else None
+                    if y is not None and ylim[0] - EPS <= y <= ylim[1] + EPS:
+                        pts.append((x, y))
+
+            # keep the two distinct border points (ignore degenerate cases)
+            unique: List[Tuple[float, float]] = []
+            for p in pts:
+                if all(abs(p[0] - q[0]) > EPS or abs(p[1] - q[1]) > EPS
+                       for q in unique):
+                    unique.append(p)
+                if len(unique) == 2:
+                    break
+
+            if len(unique) == 2:
+                lines.append(
+                    dict(
+                        line_family=fam_idx,
+                        k=k_idx,                # local index inside family
+                        angle=angle,
+                        points=unique,
+                    )
+                )
 
     return lines

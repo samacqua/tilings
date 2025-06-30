@@ -8,7 +8,16 @@ This is a straight-refactor of the previous monolithic script:
 • `@dataclass` containers document intent
 • the usual `if __name__ == "__main__":` guard makes the file import-safe
 Nothing in the numerical pipeline was altered.
+
+Relevant links:
+- https://preshing.com/20110831/penrose-tiling-explained/
+- https://pi.math.cornell.edu/~klindsey/presentations/PenroseLifePresentation.pdf
+- https://www.mathpages.com/home/kmath621/kmath621.htm
+- https://www.adamponting.com/de-bruijn-tilings/
 """
+
+# TODO: Figure out issue w/ intersections (visualzation only) + fix.
+
 from __future__ import annotations
 
 from tqdm import tqdm
@@ -25,7 +34,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.patches import Polygon
 
-from grid_samplers import generate_grid_lines, generate_random_grid_lines, generate_random_angle_grid_lines
+from grid_samplers import generate_grid_lines, generate_random_grid_lines, generate_random_angle_grid_lines, generate_grid_lines_from_ncube_projection
 
 # Configuration
 N_LINE_FAMILIES = 5
@@ -161,7 +170,7 @@ def _extreme_vertices(
 def _plot_grid(lines: List[Dict], xlim, ylim, outfile: str) -> None:
     fig, ax = plt.subplots(figsize=(10, 10))
     for ln in lines:
-        ax.plot(*zip(*ln["points"]), "k-", lw=0.5, alpha=0.7)
+        ax.plot(*zip(*ln["points"]), "k-", lw=LINEWIDTH, alpha=0.7)
     ax.set_xlim(xlim); ax.set_ylim(ylim); ax.set_aspect("equal")
     ax.axis("off")
     fig.savefig(outfile, dpi=300, bbox_inches="tight")
@@ -374,6 +383,7 @@ def main() -> None:
     parser.add_argument("--out-dir", "-O", type=str, default="out")
     parser.add_argument("--grid", "-G", type=str, default="regular")
     parser.add_argument("--no-color", action="store_true")
+    parser.add_argument("--seed", "-S", type=int, default=0)
 
     args = parser.parse_args()
 
@@ -402,12 +412,15 @@ def main() -> None:
 
     print("Generating grid...")
 
+    rng = np.random.default_rng(args.seed)
     if args.grid == "regular":
         lines = generate_grid_lines(xlim, ylim, offsets, n_line_families=N_LINE_FAMILIES, ang_offset=ADD_ANG)
     elif args.grid == "random":
-        lines = generate_random_grid_lines(xlim, ylim, N_LINE_FAMILIES)
+        lines = generate_random_grid_lines(xlim, ylim, N_LINE_FAMILIES, rng=rng)
     elif args.grid == "random-ang":
-        lines = generate_random_angle_grid_lines(xlim, ylim, offsets, N_LINE_FAMILIES)
+        lines = generate_random_angle_grid_lines(xlim, ylim, offsets, N_LINE_FAMILIES, rng=rng)
+    elif args.grid == "projection":
+        lines = generate_grid_lines_from_ncube_projection(xlim, ylim, n_dim=N_LINE_FAMILIES, rng=rng)
     else:
         raise ValueError
 
@@ -440,8 +453,8 @@ def main() -> None:
         else:
             r["color"] = angle_to_colour[round(r["smallest_angle"], num_dec_bucket)]
 
-    # _plot_grid_with_rhombi(lines, rhombi, xlim, ylim, os.path.join(args.out_dir, "grid_rhombi.svg"))
-    # _plot_rhombi(rhombi, xlim, ylim, os.path.join(args.out_dir, "rhombi.svg"))
+    _plot_grid_with_rhombi(lines, rhombi, xlim, ylim, os.path.join(args.out_dir, "grid_rhombi.svg"))
+    _plot_rhombi(rhombi, xlim, ylim, os.path.join(args.out_dir, "rhombi.svg"))
 
     # -------------------------------------------------------------------------
     # actual tiling.
