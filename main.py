@@ -41,6 +41,8 @@ N_LINE_FAMILIES = 5
 EPS = 1e-10
 ADD_ANG = 0
 BOX_SCALE = 1
+BOX_WIDTH = 1
+BOX_HEIGHT = 1
 LINEWIDTH = 0.8
 
 # Light-weight containers
@@ -167,18 +169,41 @@ def _extreme_vertices(
 
 # Tiny plotting helpers
 
+def _figsize_from_limits(xlim, ylim, base_height: float = 6.0) -> Tuple[float, float]:
+    width = xlim[1] - xlim[0]
+    height = ylim[1] - ylim[0]
+    return (base_height * width / height, base_height)
+
+
+def _expand_limits_to_aspect(xmin, xmax, ymin, ymax, aspect_ratio: float):
+    width = xmax - xmin
+    height = ymax - ymin
+    cx = 0.5 * (xmin + xmax)
+    cy = 0.5 * (ymin + ymax)
+
+    if width / height < aspect_ratio:
+        width = height * aspect_ratio
+    else:
+        height = width / aspect_ratio
+
+    half_width = 0.5 * width
+    half_height = 0.5 * height
+    return cx - half_width, cx + half_width, cy - half_height, cy + half_height
+
 def _plot_grid(lines: List[Dict], xlim, ylim, outfile: str) -> None:
-    fig, ax = plt.subplots(figsize=(10, 10))
+    fig, ax = plt.subplots(figsize=_figsize_from_limits(xlim, ylim))
+    ax.set_position([0, 0, 1, 1])
     for ln in lines:
         ax.plot(*zip(*ln["points"]), "k-", lw=LINEWIDTH, alpha=0.7)
     ax.set_xlim(xlim); ax.set_ylim(ylim); ax.set_aspect("equal")
     ax.axis("off")
-    fig.savefig(outfile, dpi=300, bbox_inches="tight")
+    fig.savefig(outfile, dpi=300, transparent=True, pad_inches=0)
     plt.close(fig)
 
 
 def _plot_grid_with_rhombi(lines, rhombi, xlim, ylim, outfile):
-    fig, ax = plt.subplots(figsize=(10, 10))
+    fig, ax = plt.subplots(figsize=_figsize_from_limits(xlim, ylim))
+    ax.set_position([0, 0, 1, 1])
     for ln in lines:
         ax.plot(*zip(*ln["points"]), "k-", lw=0.5, alpha=0.5)
     for r in rhombi:
@@ -193,12 +218,13 @@ def _plot_grid_with_rhombi(lines, rhombi, xlim, ylim, outfile):
         )
     ax.set_xlim(xlim); ax.set_ylim(ylim); ax.set_aspect("equal")
     ax.axis("off")
-    fig.savefig(outfile, dpi=300, bbox_inches="tight")
+    fig.savefig(outfile, dpi=300, transparent=True, pad_inches=0)
     plt.close(fig)
 
 
 def _plot_rhombi(rhombi, xlim, ylim, outfile):
-    fig, ax = plt.subplots(figsize=(10, 10))
+    fig, ax = plt.subplots(figsize=_figsize_from_limits(xlim, ylim))
+    ax.set_position([0, 0, 1, 1])
     for r in rhombi:
         ax.add_patch(
             Polygon(
@@ -210,7 +236,7 @@ def _plot_rhombi(rhombi, xlim, ylim, outfile):
         )
     ax.set_xlim(xlim); ax.set_ylim(ylim); ax.set_aspect("equal")
     ax.axis("off")
-    fig.savefig(outfile, dpi=300, bbox_inches="tight")
+    fig.savefig(outfile, dpi=300, transparent=True, pad_inches=0)
     plt.close(fig)
 
 # Neighbourhood + “web” reconstruction
@@ -272,6 +298,7 @@ def build_tiling(
     neighbours: Dict[int, set[int]],
     scale: float = 1.0,
     outfile: str = "rhombus_web.png",
+    canvas_aspect_ratio: float | None = None,
     debug: bool = False,
     gif_outfile: str = "rhombus_web.gif",
 ):
@@ -347,7 +374,18 @@ def build_tiling(
 
     # final plot --------------------------------------------------------------
     print("Rendering plot...")
-    fig, ax = plt.subplots(figsize=(10, 10))
+    pts = np.vstack([v for verts in placed.values() for v in verts])
+    pad = 0.5 * scale
+    xmin = pts[:, 0].min() - pad
+    xmax = pts[:, 0].max() + pad
+    ymin = pts[:, 1].min() - pad
+    ymax = pts[:, 1].max() + pad
+
+    if canvas_aspect_ratio is not None:
+        xmin, xmax, ymin, ymax = _expand_limits_to_aspect(xmin, xmax, ymin, ymax, canvas_aspect_ratio)
+
+    fig, ax = plt.subplots(figsize=_figsize_from_limits((xmin, xmax), (ymin, ymax)))
+    ax.set_position([0, 0, 1, 1])
     patches, colours = [], []
     for idx, verts in placed.items():
         patches.append(Polygon(verts, closed=True))
@@ -360,14 +398,12 @@ def build_tiling(
         linewidth=LINEWIDTH,
     )
     ax.add_collection(coll)
-    pts = np.vstack([v for verts in placed.values() for v in verts])
-    pad = 0.5 * scale
-    ax.set_xlim(pts[:, 0].min() - pad, pts[:, 0].max() + pad)
-    ax.set_ylim(pts[:, 1].min() - pad, pts[:, 1].max() + pad)
+    ax.set_xlim(xmin, xmax)
+    ax.set_ylim(ymin, ymax)
     ax.set_aspect("equal")
     ax.axis("off")
 
-    fig.savefig(outfile, dpi=600, bbox_inches="tight")
+    fig.savefig(outfile, dpi=600, transparent=True, pad_inches=0)
     plt.close(fig)
 
 
@@ -379,6 +415,8 @@ def main() -> None:
     parser.add_argument("--n-line-families", "-N", type=int, default=5)
     parser.add_argument("--rotation-angle", "-R", type=float, default=0)  # in radians / pi
     parser.add_argument("--box-scale", "-B", type=float, default=5)
+    parser.add_argument("--box-width", type=float)
+    parser.add_argument("--box-height", type=float)
     parser.add_argument("--line-width", "-L", type=float, default=0.8)
     parser.add_argument("--out-dir", "-O", type=str, default="out")
     parser.add_argument("--grid", "-G", type=str, default="regular")
@@ -387,17 +425,19 @@ def main() -> None:
 
     args = parser.parse_args()
 
-    global N_LINE_FAMILIES, ADD_ANG, BOX_SCALE, LINEWIDTH
+    global N_LINE_FAMILIES, ADD_ANG, BOX_SCALE, BOX_WIDTH, BOX_HEIGHT, LINEWIDTH
     N_LINE_FAMILIES = args.n_line_families
     BOX_SCALE = args.box_scale
+    BOX_WIDTH = args.box_width if args.box_width is not None else BOX_SCALE
+    BOX_HEIGHT = args.box_height if args.box_height is not None else BOX_SCALE
     ADD_ANG = args.rotation_angle * np.pi
     LINEWIDTH = args.line_width
 
     # -------------------------------------------------------------------------
     # 0. parameters
     # -------------------------------------------------------------------------
-    xlim = (-BOX_SCALE, BOX_SCALE)
-    ylim = (-BOX_SCALE, BOX_SCALE)
+    xlim = (-BOX_WIDTH, BOX_WIDTH)
+    ylim = (-BOX_HEIGHT, BOX_HEIGHT)
 
     # if the values of σj are all rational and distinct, and
     # no two of them sum to an integer,
@@ -466,7 +506,13 @@ def main() -> None:
             k_angle_groups[(k, angle)].append(r)
 
     neigh = compute_neighbors(rhombi)
-    build_tiling(rhombi, neigh, debug=False, outfile=os.path.join(args.out_dir, "tiling.svg"))
+    build_tiling(
+        rhombi,
+        neigh,
+        canvas_aspect_ratio=BOX_WIDTH / BOX_HEIGHT,
+        debug=False,
+        outfile=os.path.join(args.out_dir, "tiling.svg"),
+    )
 
     # -------------------------------------------------------------------------
     # console summary
